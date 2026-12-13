@@ -1,0 +1,295 @@
+# Copyright 2026 PixelCritic Contributors
+# Licensed under the Apache License, Version 2.0
+#
+# Example pull_request workflow trigger on frontend changes:
+#   on:
+#     pull_request:
+#       paths:
+#         - "**/*.tsx"
+#         - "**/*.jsx"
+#         - "**/*.css"
+#         - "**/*.html"
+#         - "**/*.vue"
+#         - "**/*.svelte"
+
+name: "PixelCritic Visual QA"
+description: "Audit desktop and mobile UI screenshots, verify surgical CSS fixes live in Playwright, and post an annotated visual QA summary on pull requests."
+author: "PixelCritic Contributors"
+
+branding:
+  icon: "eye"
+  color: "orange"
+
+inputs:
+  target:
+    description: "Target preview URL (http:// or https://) or local HTML file path to audit."
+    required: true
+  viewport:
+    description: "Viewport(s) to audit: desktop, mobile, or both."
+    required: false
+    default: "both"
+  mode:
+    description: "Audit decoding mode: fast or grounded."
+    required: false
+    default: "fast"
+  backend:
+    description: "Inference backend: oracle, openai, ollama, or hf."
+    required: false
+    default: "oracle"
+  model:
+    description: "Model ID for openai, ollama, or hf backends (e.g. pixelcritic-4b)."
+    required: false
+    default: ""
+  base-url:
+    description: "Optional OpenAI-compatible or Ollama base URL (e.g. http://localhost:11434/v1)."
+    required: false
+    default: ""
+  verify-fix:
+    description: "Run live Playwright anti-hack verification on suggested CSS patches."
+    required: false
+    default: "true"
+  annotate-dir:
+    description: "Directory where annotated before/after PNGs and report.json are written."
+    required: false
+    default: "pixelcritic-report"
+  fail-on:
+    description: "Fail the check when verdict meets or exceeds threshold: broken, needs_polish, or none."
+    required: false
+    default: "broken"
+  comment-on-pr:
+    description: "Post or update a single Markdown visual QA summary comment on pull requests."
+    required: false
+    default: "true"
+  python-version:
+    description: "Python version to install for PixelCritic."
+    required: false
+    default: "3.11"
+  package-spec:
+    description: "Pip package spec or local path to install (defaults to 'pixelcritic')."
+    required: false
+    default: "pixelcritic"
+
+outputs:
+  verdict:
+    description: "Aggregated PixelCritic verdict (clean, needs_polish, broken, or error)."
+    value: ${{ steps.audit.outputs.verdict }}
+  report-json:
+    description: "Path to the serialized PixelCritic JSON audit report."
+    value: ${{ steps.audit.outputs.report_json }}
+  summary-markdown:
+    description: "Path to the generated Markdown PR summary comment."
+    value: ${{ steps.format.outputs.summary_path }}
+  annotate-dir:
+    description: "Directory containing annotated before/after PNG overlays and report.json."
+    value: ${{ inputs.annotate-dir }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Set up Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: ${{ inputs.python-version }}
+
+    - name: Install PixelCritic and Playwright Chromium
+      shell: bash
+      env:
+        PC_PACKAGE_SPEC: ${{ inputs.package-spec }}
+      run: |
+        set -euo pipefail
+        python -m pip install --upgrade pip
+        python -m pip install "${PC_PACKAGE_SPEC}"
+        python -m playwright install chromium --with-deps || python -m playwright install chromium
+
+    - name: Run PixelCritic Visual Audit
+      id: audit
+      shell: bash
+      env:
+        PC_TARGET: ${{ inputs.target }}
+        PC_VIEWPORT: ${{ inputs.viewport }}
+        PC_MODE: ${{ inputs.mode }}
+        PC_BACKEND: ${{ inputs.backend }}
+        PC_MODEL: ${{ inputs.model }}
+        PC_BASE_URL: ${{ inputs.base-url }}
+        PC_VERIFY_FIX: ${{ inputs.verify-fix }}
+        PC_ANNOTATE_DIR: ${{ inputs.annotate-dir }}
+        PC_FAIL_ON: ${{ inputs.fail-on }}
+      run: |
+        set -euo pipefail
+        mkdir -p "${PC_ANNOTATE_DIR}"
+        REPORT_PATH="${PC_ANNOTATE_DIR}/report.json"
+
+        CMD=(
+          python -m pixelcritic.cli audit "${PC_TARGET}"
+          --viewport "${PC_VIEWPORT}"
+          --mode "${PC_MODE}"
+          --backend "${PC_BACKEND}"
+          --annotate "${PC_ANNOTATE_DIR}"
+          --fail-on "${PC_FAIL_ON}"
+          --json
+        )
+        if [[ "${PC_VERIFY_FIX}" == "true" ]]; then
+          CMD+=(--verify-fix)
+        fi
+        if [[ -n "${PC_MODEL}" ]]; then
+          CMD+=(--model "${PC_MODEL}")
+        fi
+        if [[ -n "${PC_BASE_URL}" ]]; then
+          CMD+=(--base-url "${PC_BASE_URL}")
+        fi
+
+        set +e
+        "${CMD[@]}" > "${REPORT_PATH}"
+        AUDIT_EXIT=$?
+        set -e
+
+        VERDICT="$(python -c 'import json, sys; print(json.load(open(sys.argv[1], encoding="utf-8")).get("verdict", "error"))' "${REPORT_PATH}" 2>/dev/null || echo "error")"
+        echo "verdict=${VERDICT}" >> "${GITHUB_OUTPUT}"
+        echo "report_json=${REPORT_PATH}" >> "${GITHUB_OUTPUT}"
+        echo "exit_code=${AUDIT_EXIT}" >> "${GITHUB_OUTPUT}"
+
+    - name: Build Markdown Visual QA Summary
+      id: format
+      shell: bash
+      env:
+        PC_ANNOTATE_DIR: ${{ inputs.annotate-dir }}
+        PC_REPORT_JSON: ${{ steps.audit.outputs.report_json }}
+      run: |
+        set -euo pipefail
+        SUMMARY_PATH="${PC_ANNOTATE_DIR}/summary.md"
+        python - "${PC_REPORT_JSON}" "${SUMMARY_PATH}" <<'PY'
+        import json
+        import sys
+        from pathlib import Path
+
+        report_path = Path(sys.argv[1])
+        summary_path = Path(sys.argv[2])
+        data = json.loads(report_path.read_text(encoding="utf-8"))
+
+        verdict = str(data.get("verdict", "error")).lower()
+        badges = {
+            "clean": "PASS - CLEAN",
+            "needs_polish": "WARN - NEEDS POLISH",
+            "broken": "FAIL - BROKEN",
+            "error": "ERROR",
+        }
+        badge = badges.get(verdict, verdict.upper())
+        scores = data.get("scores") or {}
+        defects = data.get("defects") or []
+        verified_fix = data.get("verified_fix")
+        full_page_fixed = data.get("full_page_fixed")
+        css_diff = (data.get("css_diff") or "").strip()
+
+        lines = [
+            "<!-- pixelcritic-visual-qa -->",
+            f"## PixelCritic Visual QA: `{badge}`",
+            "",
+            f"- **Target:** `{data.get('target', '')}`",
+            f"- **Defects Localized:** `{len(defects)}`",
+        ]
+        if verified_fix is not None:
+            fix_label = (
+                "PASS (full-page verified in Playwright)"
+                if full_page_fixed
+                else ("PASS (verified in Playwright)" if verified_fix else "FAIL")
+            )
+            lines.append(f"- **Playwright CSS Patch Verify:** `{fix_label}`")
+
+        lines.extend(
+            [
+                "",
+                "| Visual Craft | Usability & A11y | Anti-Slop |",
+                "| :---: | :---: | :---: |",
+                f"| **{scores.get('visual_craft', 0.0):.1f} / 10** | **{scores.get('usability_a11y', 0.0):.1f} / 10** | **{scores.get('anti_slop', 0.0):.1f} / 10** |",
+            ]
+        )
+
+        if defects:
+            lines.extend(
+                [
+                    "",
+                    "### Localized Defects",
+                    "",
+                    "| ID | Severity | Viewport | Category | Selector | Diagnosis |",
+                    "| :--- | :---: | :---: | :--- | :--- | :--- |",
+                ]
+            )
+            for d in defects:
+                diag = str(d.get("explanation", "")).replace("|", "\\|").replace("\n", " ")
+                sel = str(d.get("selector", "")).replace("|", "\\|")
+                lines.append(
+                    f"| `{d.get('id', '')}` | `{d.get('severity', '')}` | `{d.get('viewport', '')}` "
+                    f"| `{d.get('category', '')}` | `{sel}` | {diag} |"
+                )
+
+        if css_diff:
+            lines.extend(
+                [
+                    "",
+                    "### Playwright-Verified CSS Patch",
+                    "",
+                    "```css",
+                    css_diff,
+                    "```",
+                ]
+            )
+
+        artifacts = []
+        for rep in data.get("reports") or []:
+            if rep.get("before_annotated_path"):
+                artifacts.append(f"`{rep['before_annotated_path']}`")
+            if rep.get("after_fixed_path"):
+                artifacts.append(f"`{rep['after_fixed_path']}`")
+        if artifacts:
+            lines.extend(["", "**Annotated Artifacts:** " + ", ".join(artifacts)])
+
+        markdown = "\n".join(lines) + "\n"
+        summary_path.write_text(markdown, encoding="utf-8")
+        PY
+
+        cat "${SUMMARY_PATH}" >> "${GITHUB_STEP_SUMMARY}"
+        echo "summary_path=${SUMMARY_PATH}" >> "${GITHUB_OUTPUT}"
+
+    - name: Comment Visual QA Summary on Pull Request
+      if: ${{ github.event_name == 'pull_request' && inputs.comment-on-pr == 'true' }}
+      uses: actions/github-script@v7
+      env:
+        PC_SUMMARY_PATH: ${{ steps.format.outputs.summary_path }}
+      with:
+        script: |
+          const fs = require("fs");
+          const body = fs.readFileSync(process.env.PC_SUMMARY_PATH, "utf8");
+          const marker = "<!-- pixelcritic-visual-qa -->";
+          const { owner, repo } = context.repo;
+          const issue_number = context.issue.number;
+          const comments = await github.rest.issues.listComments({
+            owner,
+            repo,
+            issue_number,
+            per_page: 100,
+          });
+          const existing = comments.data.find(
+            (c) => c.body && c.body.includes(marker)
+          );
+          if (existing) {
+            await github.rest.issues.updateComment({
+              owner,
+              repo,
+              comment_id: existing.id,
+              body,
+            });
+          } else {
+            await github.rest.issues.createComment({
+              owner,
+              repo,
+              issue_number,
+              body,
+            });
+          }
+
+    - name: Enforce Visual QA Threshold
+      shell: bash
+      env:
+        PC_EXIT_CODE: ${{ steps.audit.outputs.exit_code }}
+      run: |
+        exit "${PC_EXIT_CODE}"

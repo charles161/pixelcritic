@@ -49,7 +49,7 @@ dev = [
 ]
 train = [
   "torch>=2.3",
-  "transformers>=4.46",
+  "transformers>=4.57",
   "peft>=0.13",
   "trl>=0.12",
   "datasets>=2.20",
@@ -61,6 +61,10 @@ mcp = [
   "mcp>=1.0",
   "fastmcp>=0.4",
 ]
+
+[project.scripts]
+pixelcritic = "pixelcritic.cli:main"
+pixelcritic-mcp = "pixelcritic.mcp_server:run_stdio"
 
 [tool.setuptools.packages.find]
 where = ["."]

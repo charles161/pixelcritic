@@ -1,0 +1,47 @@
+# Copyright 2026 PixelCritic Contributors
+# Licensed under the Apache License, Version 2.0
+#
+# Stage-1 Cold-Start SFT Configuration: Phase 3A Ablation Challenger (Qwen3.5-4B)
+# Identical LoRA/LR recipe to sft_qwen3vl_4b.yaml for apples-to-apples bake-off.
+
+stage: sft
+run_name: pixelcritic_sft_qwen35_4b
+model_id: Qwen/Qwen3.5-4B
+dtype: bfloat16
+attn_implementation: sdpa
+trust_remote_code: false
+
+# Dynamic-resolution ViT bounds matching PixelCritic 1440x900 -> 896x560
+min_pixels: 200704
+max_pixels: 501760
+max_seq_len: 2048
+# Explicitly suppress Qwen3.5 default thinking block in MODE=FAST
+enable_thinking_in_fast: false
+
+# Multimodal projector + LLM (full-attn + Gated DeltaNet linear_attn) LoRA; frozen ViT
+lora:
+  r: 32
+  lora_alpha: 64
+  lora_dropout: 0.05
+  bias: none
+  train_projector: true
+  freeze_vision_encoder: true
+
+training:
+  epochs: 2
+  max_steps: null
+  max_samples: null
+  per_device_batch_size: 2
+  grad_accum_steps: 16
+  effective_batch_size: 32
+  learning_rate: 1.5e-4
+  min_lr_ratio: 0.05
+  warmup_ratio: 0.05
+  weight_decay: 0.01
+  max_grad_norm: 1.0
+  gradient_checkpointing: true
+  optimizer: adamw_torch
+  seed: 42
+  log_steps: 10
+  save_steps: 250
+  keep_last_checkpoints: 3

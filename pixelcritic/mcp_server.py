@@ -1,0 +1,234 @@
+# Copyright 2026 PixelCritic Contributors
+# Licensed under the Apache License, Version 2.0
+
+"""FastMCP server exposing PixelCritic visual audit, DOM pruning, and CSS verification tools."""
+
+from __future__ import annotations
+
+import os
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from pixelcritic.runtime.backends import InferenceBackend, OpenAICompatBackend
+from pixelcritic.runtime.loop import (
+    audit_target,
+    prune_target_dom,
+    verify_target_css_patches,
+)
+from pixelcritic.schema import CSSPatch
+
+_FastMCPClass: Any = None
+try:
+    from mcp.server.fastmcp import FastMCP as _ImportedFastMCP  # type: ignore[import-not-found]
+
+    _FastMCPClass = _ImportedFastMCP
+except ImportError:
+    try:
+        from fastmcp import FastMCP as _ImportedFastMCP  # type: ignore[import-not-found]
+
+        _FastMCPClass = _ImportedFastMCP
+    except ImportError:
+        _FastMCPClass = None
+
+HAS_MCP: bool = _FastMCPClass is not None
+
+
+@dataclass
+class FallbackMCPServer:
+    """Zero-crash local tool registry returned when optional mcp/fastmcp extras are absent."""
+
+    name: str = "pixelcritic"
+    is_fallback: bool = True
+    tools: dict[str, Callable[..., Any]] = field(default_factory=dict)
+
+    def tool(self) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
+        """Register a tool callable on the fallback server."""
+
+        def _decorator(fn: Callable[..., Any]) -> Callable[..., Any]:
+            self.tools[fn.__name__] = fn
+            return fn
+
+        return _decorator
+
+    def list_tools(self) -> list[str]:
+        """Return registered tool names in registration order."""
+        return list(self.tools.keys())
+
+    def call_tool(self, name: str, **kwargs: Any) -> Any:
+        """Invoke a registered tool directly by name."""
+        if name not in self.tools:
+            raise KeyError(f"Unknown PixelCritic MCP tool: {name!r}")
+        return self.tools[name](**kwargs)
+
+    def run(self, *_args: Any, **_kwargs: Any) -> None:
+        raise RuntimeError(
+            "MCP stdio transport requires the optional 'mcp' or 'fastmcp' package. "
+            "Install with: pip install 'pixelcritic[mcp]'"
+        )
+
+
+def _normalize_ollama_base_url(raw_url: str) -> str:
+    base = raw_url.strip().rstrip("/")
+    if not base.startswith(("http://", "https://")):
+        base = f"http://{base}"
+    if base.endswith("/chat/completions") or base.endswith("/v1"):
+        return base
+    return f"{base}/v1"
+
+
+def _resolve_mcp_backend(
+    base_url: str | None,
+    model: str | None,
+) -> tuple[InferenceBackend | None, bool]:
+    resolved_base_url = base_url or os.environ.get("PIXELCRITIC_BASE_URL")
+    if resolved_base_url:
+        resolved_model = model or os.environ.get("PIXELCRITIC_MODEL") or "pixelcritic-4b"
+        return (
+            OpenAICompatBackend(
+                base_url=resolved_base_url,
+                model_id=resolved_model,
+                runtime_label="openai-compat",
+            ),
+            False,
+        )
+    if model and model.strip().lower() != "oracle":
+        ollama_url = _normalize_ollama_base_url(
+            os.environ.get("OLLAMA_HOST") or "http://localhost:11434"
+        )
+        return (
+            OpenAICompatBackend(
+                base_url=ollama_url,
+                model_id=model.strip(),
+                runtime_label="ollama",
+                api_key_env=None,
+            ),
+            False,
+        )
+    return None, True
+
+
+def pixelcritic_audit_url(
+    url: str,
+    viewports: Sequence[str] = ("desktop", "mobile"),
+    mode: str = "FAST",
+    verify_fix: bool = True,
+    base_url: str | None = None,
+    model: str | None = None,
+) -> dict[str, Any]:
+    """Audit a live HTTP(S) URL across viewports with optional live Playwright fix verification."""
+    cleaned_url = url.strip()
+    if not cleaned_url.lower().startswith(("http://", "https://")):
+        raise ValueError(
+            f"pixelcritic_audit_url expects an http:// or https:// URL, got {url!r}"
+        )
+    backend, use_oracle = _resolve_mcp_backend(base_url=base_url, model=model)
+    result = audit_target(
+        cleaned_url,
+        viewports=tuple(viewports),
+        mode=mode.strip().upper(),  # type: ignore[arg-type]
+        backend=backend,
+        use_oracle_fallback=use_oracle,
+        verify_fix=bool(verify_fix),
+        allow_network=True,
+    )
+    return result.to_dict()
+
+
+def pixelcritic_audit_html(
+    html_path: str,
+    viewports: Sequence[str] = ("desktop", "mobile"),
+    mode: str = "FAST",
+    verify_fix: bool = True,
+    annotate_dir: str | None = None,
+    base_url: str | None = None,
+    model: str | None = None,
+) -> dict[str, Any]:
+    """Audit a local HTML file across viewports with optional patch verification and PNG overlays."""
+    backend, use_oracle = _resolve_mcp_backend(base_url=base_url, model=model)
+    result = audit_target(
+        Path(html_path),
+        viewports=tuple(viewports),
+        mode=mode.strip().upper(),  # type: ignore[arg-type]
+        backend=backend,
+        use_oracle_fallback=use_oracle,
+        verify_fix=bool(verify_fix),
+        annotate_dir=annotate_dir,
+        allow_network=False,
+    )
+    return result.to_dict()
+
+
+def pixelcritic_verify_css_patch(
+    url_or_path: str,
+    css_patches: str | dict[str, Any] | Sequence[CSSPatch | dict[str, Any]],
+    viewport: str = "desktop",
+) -> dict[str, Any]:
+    """Verify CSS patches live in Playwright with anti-reward-hacking invariants."""
+    return verify_target_css_patches(
+        url_or_path,
+        css_patches,
+        viewport=viewport,
+    )
+
+
+def pixelcritic_prune_dom(
+    url_or_path: str,
+    viewport: str = "desktop",
+    drop_flags: bool = False,
+) -> dict[str, Any]:
+    """Extract a deterministic <=2KB pruned DOM & computed-style JSON summary."""
+    pruned_dict, compact_json = prune_target_dom(
+        url_or_path,
+        viewport=viewport,
+        drop_flags=bool(drop_flags),
+    )
+    return {
+        "target": str(url_or_path),
+        "viewport": viewport,
+        "bytes": len(compact_json.encode("utf-8")),
+        "dom": pruned_dict,
+        "dom_json": compact_json,
+    }
+
+
+_CORE_TOOLS: tuple[Callable[..., Any], ...] = (
+    pixelcritic_audit_url,
+    pixelcritic_audit_html,
+    pixelcritic_verify_css_patch,
+    pixelcritic_prune_dom,
+)
+
+
+def create_mcp_server(fastmcp_cls: Any | None = None) -> Any:
+    """Build a PixelCritic FastMCP server (or zero-crash FallbackMCPServer if extras are absent)."""
+    cls = fastmcp_cls if fastmcp_cls is not None else _FastMCPClass
+    server = cls("pixelcritic") if cls is not None else FallbackMCPServer(name="pixelcritic")
+    for fn in _CORE_TOOLS:
+        server.tool()(fn)
+    return server
+
+
+def run_stdio() -> None:
+    """Start the PixelCritic MCP server over stdio transport."""
+    server = create_mcp_server()
+    try:
+        server.run(transport="stdio")
+    except TypeError:
+        server.run()
+
+
+__all__ = [
+    "FallbackMCPServer",
+    "HAS_MCP",
+    "create_mcp_server",
+    "pixelcritic_audit_html",
+    "pixelcritic_audit_url",
+    "pixelcritic_prune_dom",
+    "pixelcritic_verify_css_patch",
+    "run_stdio",
+]
+
+if __name__ == "__main__":
+    run_stdio()

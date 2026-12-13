@@ -1,0 +1,491 @@
+# Copyright 2026 PixelCritic Contributors
+# Licensed under the Apache License, Version 2.0
+
+"""Command-line interface for PixelCritic visual auditing, DOM pruning, CSS verification, and benchmarking."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+from collections.abc import Sequence
+from pathlib import Path
+from typing import Any
+
+from pixelcritic.dom_pruner import MAX_DOM_BYTES
+from pixelcritic.runtime.backends import (
+    HuggingFaceVLMBackend,
+    InferenceBackend,
+    OpenAICompatBackend,
+)
+from pixelcritic.runtime.loop import (
+    AuditRunResult,
+    audit_target,
+    prune_target_dom,
+    verify_target_css_patches,
+)
+from pixelcritic.schema import AuditMode
+
+_VERDICT_ORDER: dict[str, int] = {
+    "clean": 0,
+    "needs_polish": 1,
+    "broken": 2,
+    "error": 3,
+}
+
+
+def _normalize_ollama_base_url(raw_url: str | None) -> str:
+    base = (raw_url or os.environ.get("OLLAMA_HOST") or "http://localhost:11434").strip().rstrip("/")
+    if not base.startswith(("http://", "https://")):
+        base = f"http://{base}"
+    if base.endswith("/chat/completions") or base.endswith("/v1"):
+        return base
+    return f"{base}/v1"
+
+
+def _resolve_backend(
+    backend_name: str,
+    model: str | None,
+    base_url: str | None,
+    lora: str | None = None,
+) -> tuple[InferenceBackend | None, bool]:
+    kind = backend_name.strip().lower()
+    if kind == "oracle":
+        return None, True
+    if kind == "openai":
+        resolved_url = (
+            base_url
+            or os.environ.get("PIXELCRITIC_BASE_URL")
+            or "http://localhost:8000/v1"
+        )
+        resolved_model = model or os.environ.get("PIXELCRITIC_MODEL") or "pixelcritic-4b"
+        return (
+            OpenAICompatBackend(
+                base_url=resolved_url,
+                model_id=resolved_model,
+                runtime_label="openai-compat",
+            ),
+            False,
+        )
+    if kind == "ollama":
+        resolved_url = _normalize_ollama_base_url(base_url)
+        resolved_model = model or os.environ.get("PIXELCRITIC_MODEL") or "pixelcritic"
+        return (
+            OpenAICompatBackend(
+                base_url=resolved_url,
+                model_id=resolved_model,
+                runtime_label="ollama",
+                api_key_env=None,
+            ),
+            False,
+        )
+    if kind == "hf":
+        resolved_model = model or "Qwen/Qwen3-VL-4B-Instruct"
+        return (
+            HuggingFaceVLMBackend(
+                model_id=resolved_model,
+                lora_adapter_path=lora,
+            ),
+            False,
+        )
+    raise ValueError(f"Unsupported backend {backend_name!r}; expected oracle, openai, hf, or ollama")
+
+
+def _parse_mode_arg(raw_mode: str) -> AuditMode:
+    upper = raw_mode.strip().upper()
+    if upper not in ("FAST", "GROUNDED"):
+        raise argparse.ArgumentTypeError(f"Invalid mode {raw_mode!r}; expected fast or grounded")
+    return upper  # type: ignore[return-value]
+
+
+def _should_fail_audit(verdict: str, fail_on: str) -> bool:
+    policy = fail_on.strip().lower()
+    if policy == "none":
+        return False
+    if policy == "broken":
+        return _VERDICT_ORDER.get(verdict, 3) >= _VERDICT_ORDER["broken"]
+    if policy == "needs_polish":
+        return _VERDICT_ORDER.get(verdict, 3) >= _VERDICT_ORDER["needs_polish"]
+    raise ValueError(f"Unsupported --fail-on value {fail_on!r}")
+
+
+def _format_human_audit_report(result: AuditRunResult) -> str:
+    lines: list[str] = []
+    verdict_badge = result.verdict.upper()
+    lines.append(f"PixelCritic Audit [{verdict_badge}] - {result.target}")
+
+    if result.scores:
+        lines.append(
+            "Scores: "
+            f"visual_craft={result.scores.get('visual_craft', 0.0):.1f}/10 | "
+            f"usability_a11y={result.scores.get('usability_a11y', 0.0):.1f}/10 | "
+            f"anti_slop={result.scores.get('anti_slop', 0.0):.1f}/10"
+        )
+
+    for rep in result.reports:
+        lines.append(
+            f"\nViewport: {rep.viewport} ({rep.width}x{rep.height}) | "
+            f"verdict={rep.verdict} | defects={len(rep.defects)} | "
+            f"dom={rep.dom_bytes}B | render={rep.render_ms:.0f}ms | infer={rep.inference_ms:.0f}ms"
+        )
+        if not rep.parse_ok and rep.parse_error:
+            lines.append(f"  [parse_error] {rep.parse_error}")
+        for defect in rep.defects:
+            bbox = list(defect.bbox_1000)
+            lines.append(
+                f"  - {defect.id} [{defect.severity}] {defect.category} "
+                f"bbox={bbox} selector={defect.selector}"
+            )
+            lines.append(f"    {defect.explanation}")
+        if rep.verification is not None:
+            v = rep.verification
+            status = "PASS" if (v["passed"] and v["anti_hack"]["passed"]) else "FAIL"
+            lines.append(
+                f"  Playwright Verify: {status} "
+                f"(fixed={v['fixed_count']}/{v['total_before']}, "
+                f"full_page_fixed={v['full_page_fixed']}, "
+                f"anti_hack={v['anti_hack']['passed']}, "
+                f"verify={v['verify_ms']:.1f}ms)"
+            )
+            if v["anti_hack"]["violations"]:
+                lines.append("    Anti-hack violations: " + "; ".join(v["anti_hack"]["violations"]))
+        if rep.before_annotated_path:
+            lines.append(f"  Annotated before: {rep.before_annotated_path}")
+        if rep.after_fixed_path:
+            lines.append(f"  Verified after:   {rep.after_fixed_path}")
+
+    if result.css_diff:
+        lines.append("\nSuggested CSS Patch:")
+        lines.append(result.css_diff)
+
+    if result.report_path:
+        lines.append(f"\nReport saved: {result.report_path}")
+
+    return "\n".join(lines) + "\n"
+
+
+def _load_css_json_arg(raw_arg: str) -> Any:
+    candidate = Path(raw_arg)
+    if candidate.is_file():
+        return json.loads(candidate.read_text(encoding="utf-8"))
+    return json.loads(raw_arg)
+
+
+def _cmd_audit(args: argparse.Namespace) -> int:
+    backend, use_oracle = _resolve_backend(
+        backend_name=args.backend,
+        model=args.model,
+        base_url=args.base_url,
+        lora=args.lora,
+    )
+    viewports = ("desktop", "mobile") if args.viewport == "both" else (args.viewport,)
+    result = audit_target(
+        args.target,
+        viewports=viewports,
+        mode=args.mode,
+        backend=backend,
+        use_oracle_fallback=use_oracle,
+        verify_fix=bool(args.verify_fix),
+        annotate_dir=args.annotate,
+        allow_network=bool(args.allow_network),
+        timeout_ms=int(args.timeout_ms),
+    )
+
+    if args.json:
+        sys.stdout.write(json.dumps(result.to_dict(), indent=2, ensure_ascii=False) + "\n")
+    else:
+        sys.stdout.write(_format_human_audit_report(result))
+
+    return 2 if _should_fail_audit(result.verdict, args.fail_on) else 0
+
+
+def _cmd_bench(args: argparse.Namespace) -> int:
+    from pixelcritic.bench import evaluate as bench_evaluate
+
+    forwarded: list[str] = [
+        "--manifest",
+        str(args.manifest),
+        "--predictions",
+        str(args.predictions),
+        "--mode",
+        args.mode,
+        "--runtime-label",
+        args.runtime_label,
+        "--workers",
+        str(args.workers),
+    ]
+    if args.out is not None:
+        forwarded.extend(["--out", str(args.out)])
+    if args.markdown_out is not None:
+        forwarded.extend(["--markdown-out", str(args.markdown_out)])
+    if args.cases_out is not None:
+        forwarded.extend(["--cases-out", str(args.cases_out)])
+    if args.model_id is not None:
+        forwarded.extend(["--model-id", str(args.model_id)])
+    if args.no_playwright:
+        forwarded.append("--no-playwright")
+    if args.verify_hashes:
+        forwarded.append("--verify-hashes")
+
+    return int(bench_evaluate.main(forwarded))
+
+
+def _cmd_prune(args: argparse.Namespace) -> int:
+    _, compact_json = prune_target_dom(
+        args.target,
+        viewport=args.viewport,
+        drop_flags=bool(args.drop_flags),
+        max_bytes=int(args.max_bytes),
+        allow_network=bool(args.allow_network),
+        timeout_ms=int(args.timeout_ms),
+    )
+    sys.stdout.write(compact_json + "\n")
+    return 0
+
+
+def _cmd_verify(args: argparse.Namespace) -> int:
+    raw_payload = _load_css_json_arg(args.css_json)
+    result = verify_target_css_patches(
+        args.target,
+        raw_payload,
+        viewport=args.viewport,
+        allow_network=bool(args.allow_network),
+        timeout_ms=int(args.timeout_ms),
+    )
+    sys.stdout.write(json.dumps(result, indent=2, ensure_ascii=False) + "\n")
+    return 0 if (result["passed"] and result["anti_hack"]["passed"]) else 2
+
+
+def _cmd_mcp(_args: argparse.Namespace) -> int:
+    from pixelcritic.mcp_server import run_stdio
+
+    run_stdio()
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """Build the top-level PixelCritic CLI argument parser."""
+    parser = argparse.ArgumentParser(
+        prog="pixelcritic",
+        description="PixelCritic local visual QA, Playwright CSS patch verifier, and benchmark CLI.",
+    )
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    # 1. audit
+    p_audit = subparsers.add_parser(
+        "audit",
+        help="Run a visual audit on a URL or local HTML file with optional Playwright fix verification.",
+    )
+    p_audit.add_argument("target", help="HTTP(S) URL or local HTML file path to audit")
+    p_audit.add_argument(
+        "--viewport",
+        choices=("desktop", "mobile", "both"),
+        default="both",
+        help="Viewport(s) to audit (default: both)",
+    )
+    p_audit.add_argument(
+        "--mode",
+        type=_parse_mode_arg,
+        default="FAST",
+        help="Audit output mode: fast or grounded (default: fast)",
+    )
+    p_audit.add_argument(
+        "--backend",
+        choices=("oracle", "openai", "hf", "ollama"),
+        default="oracle",
+        help="Inference backend (default: oracle for zero-GPU deterministic CI/local)",
+    )
+    p_audit.add_argument("--model", default=None, help="Model ID for openai/ollama/hf backends")
+    p_audit.add_argument("--base-url", default=None, help="Base URL for openai or ollama server")
+    p_audit.add_argument("--lora", default=None, help="Optional LoRA adapter path for hf backend")
+    p_audit.add_argument(
+        "--verify-fix",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Verify suggested CSS patches live in Playwright with anti-hack guards",
+    )
+    p_audit.add_argument(
+        "--annotate",
+        type=Path,
+        default=None,
+        help="Output directory to write annotated before/after PNGs and report.json",
+    )
+    p_audit.add_argument(
+        "--fail-on",
+        choices=("broken", "needs_polish", "none"),
+        default="none",
+        help="Return exit code 2 when verdict meets or exceeds this threshold (default: none)",
+    )
+    p_audit.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit strict JSON report to stdout",
+    )
+    p_audit.add_argument(
+        "--allow-network",
+        action="store_true",
+        help="Allow external network requests when auditing local HTML files",
+    )
+    p_audit.add_argument(
+        "--timeout-ms",
+        type=int,
+        default=15000,
+        help="Playwright navigation/render timeout in milliseconds (default: 15000)",
+    )
+    p_audit.set_defaults(func=_cmd_audit)
+
+    # 2. bench
+    p_bench = subparsers.add_parser(
+        "bench",
+        help="Evaluate saved predictions against a PixelCritic-Bench manifest.",
+    )
+    p_bench.add_argument(
+        "--manifest",
+        type=Path,
+        default=Path("bench/v1/manifest.json"),
+        help="Path to benchmark manifest.json (default: bench/v1/manifest.json)",
+    )
+    p_bench.add_argument(
+        "--predictions",
+        required=True,
+        type=Path,
+        help="Path to predictions JSONL file",
+    )
+    p_bench.add_argument("--out", type=Path, default=None, help="Output path for JSON EvalSummary")
+    p_bench.add_argument(
+        "--markdown-out",
+        type=Path,
+        default=None,
+        help="Output path for Markdown leaderboard table",
+    )
+    p_bench.add_argument(
+        "--cases-out",
+        type=Path,
+        default=None,
+        help="Optional output path for per-case JSONL breakdown",
+    )
+    p_bench.add_argument(
+        "--mode",
+        type=_parse_mode_arg,
+        default="FAST",
+        help="Evaluation parsing mode: fast or grounded (default: fast)",
+    )
+    p_bench.add_argument("--model-id", default=None, help="Override model ID label")
+    p_bench.add_argument(
+        "--runtime-label",
+        default="replay-jsonl",
+        help="Runtime label shown in leaderboard table",
+    )
+    p_bench.add_argument(
+        "--no-playwright",
+        action="store_true",
+        help="Skip live Playwright CSS patch verification",
+    )
+    p_bench.add_argument(
+        "--workers",
+        type=int,
+        default=2,
+        help="Number of persistent Chromium workers for benchmark verification",
+    )
+    p_bench.add_argument(
+        "--verify-hashes",
+        action="store_true",
+        help="Verify SHA-256 digests recorded in manifest.json before scoring",
+    )
+    p_bench.set_defaults(func=_cmd_bench)
+
+    # 3. prune
+    p_prune = subparsers.add_parser(
+        "prune",
+        help="Extract a deterministic <=2KB pruned DOM & computed-style JSON summary.",
+    )
+    p_prune.add_argument("target", help="HTTP(S) URL or local HTML file path")
+    p_prune.add_argument(
+        "--viewport",
+        choices=("desktop", "mobile"),
+        default="desktop",
+        help="Viewport kind to extract (default: desktop)",
+    )
+    p_prune.add_argument(
+        "--drop-flags",
+        action="store_true",
+        help="Omit heuristic anomaly flag tags ('f') from pruned element entries",
+    )
+    p_prune.add_argument(
+        "--max-bytes",
+        type=int,
+        default=MAX_DOM_BYTES,
+        help=f"Maximum UTF-8 byte budget (default: {MAX_DOM_BYTES})",
+    )
+    p_prune.add_argument(
+        "--allow-network",
+        action="store_true",
+        help="Allow external network requests when pruning local HTML files",
+    )
+    p_prune.add_argument(
+        "--timeout-ms",
+        type=int,
+        default=15000,
+        help="Playwright timeout in milliseconds (default: 15000)",
+    )
+    p_prune.set_defaults(func=_cmd_prune)
+
+    # 4. verify
+    p_verify = subparsers.add_parser(
+        "verify",
+        help="Verify CSS patches live in Playwright with anti-reward-hacking invariants.",
+    )
+    p_verify.add_argument("target", help="HTTP(S) URL or local HTML file path")
+    p_verify.add_argument(
+        "--css-json",
+        required=True,
+        help="Path to JSON file or inline JSON containing CSSPatch object(s) or PixelCritic output",
+    )
+    p_verify.add_argument(
+        "--viewport",
+        choices=("desktop", "mobile"),
+        default="desktop",
+        help="Viewport kind to verify (default: desktop)",
+    )
+    p_verify.add_argument(
+        "--allow-network",
+        action="store_true",
+        help="Allow external network requests when verifying local HTML files",
+    )
+    p_verify.add_argument(
+        "--timeout-ms",
+        type=int,
+        default=15000,
+        help="Playwright timeout in milliseconds (default: 15000)",
+    )
+    p_verify.set_defaults(func=_cmd_verify)
+
+    # 5. mcp
+    p_mcp = subparsers.add_parser(
+        "mcp",
+        help="Launch the PixelCritic MCP server over stdio.",
+    )
+    p_mcp.set_defaults(func=_cmd_mcp)
+
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """Entry point for the PixelCritic CLI (returns 0 on pass, 2 on threshold/verify fail, 1 on error)."""
+    parser = build_parser()
+    args = parser.parse_args(list(argv) if argv is not None else None)
+    try:
+        return int(args.func(args))
+    except (FileNotFoundError, ValueError, json.JSONDecodeError, RuntimeError) as exc:
+        sys.stderr.write(f"pixelcritic error: {exc}\n")
+        return 1
+
+
+__all__ = [
+    "build_parser",
+    "main",
+]
+
+if __name__ == "__main__":
+    raise SystemExit(main())
