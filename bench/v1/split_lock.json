@@ -1,0 +1,363 @@
+{
+  "schema_version": "1.0",
+  "created_utc": "2026-12-13T04:01:56Z",
+  "bench_family_count": 13,
+  "train_family_count": 57,
+  "bench_ratio": 0.1857,
+  "overlap_count": 0,
+  "bench_families": [
+    {
+      "family_id": "synth_analytics_dash",
+      "source_type": "synthetic",
+      "is_hard_negative": false
+    },
+    {
+      "family_id": "synth_hardneg_dark_terminal",
+      "source_type": "synthetic",
+      "is_hard_negative": true
+    },
+    {
+      "family_id": "synth_hardneg_dense_fin_grid",
+      "source_type": "synthetic",
+      "is_hard_negative": true
+    },
+    {
+      "family_id": "synth_hardneg_vivid_luxury",
+      "source_type": "synthetic",
+      "is_hard_negative": true
+    },
+    {
+      "family_id": "synth_mobile_consumer",
+      "source_type": "synthetic",
+      "is_hard_negative": false
+    },
+    {
+      "family_id": "synth_saas_pricing",
+      "source_type": "synthetic",
+      "is_hard_negative": false
+    },
+    {
+      "family_id": "wild_ext_040b20f70d",
+      "source_type": "wild_external",
+      "is_hard_negative": false
+    },
+    {
+      "family_id": "wild_ext_13d52c2be5",
+      "source_type": "wild_external",
+      "is_hard_negative": false
+    },
+    {
+      "family_id": "wild_ext_189f573975",
+      "source_type": "wild_external",
+      "is_hard_negative": false
+    },
+    {
+      "family_id": "wild_ext_1b29f4a7ed",
+      "source_type": "wild_external",
+      "is_hard_negative": false
+    },
+    {
+      "family_id": "wild_ext_1d18933c27",
+      "source_type": "wild_external",
+      "is_hard_negative": false
+    },
+    {
+      "family_id": "wild_oss_dashboard_sticky_occlude",
+      "source_type": "wild_oss",
+      "is_hard_negative": false
+    },
+    {
+      "family_id": "wild_oss_legacy_pricing_matrix",
+      "source_type": "wild_oss",
+      "is_hard_negative": false
+    }
+  ],
+  "train_families": [
+    {
+      "family_id": "synth_architecture_studio",
+      "source_type": "synthetic",
+      "is_hard_negative": false
+    },
+    {
+      "family_id": "synth_bakery_preorder",
+      "source_type": "synthetic",
+      "is_hard_negative": false
+    },
+    {
+      "family_id": "synth_climate_telemetry",
+      "source_type": "synthetic",
+      "is_hard_negative": false
+    },
+    {
+      "family_id": "synth_clinical_portal",
+      "source_type": "synthetic",
+      "is_hard_negative": false
+    },
+    {
+      "family_id": "synth_community_forum",
+      "source_type": "synthetic",
+      "is_hard_negative": false
+    },
+    {
+      "family_id": "synth_dev_docs",
+      "source_type": "synthetic",
+      "is_hard_negative": false
+    },
+    {
+      "family_id": "synth_ecom_pdp",
+      "source_type": "synthetic",
+      "is_hard_negative": false
+    },
+    {
+      "family_id": "synth_editorial_newsletter",
+      "source_type": "synthetic",
+      "is_hard_negative": false
+    },
+    {
+      "family_id": "synth_education_course",
+      "source_type": "synthetic",
+      "is_hard_negative": false
+    },
+    {
+      "family_id": "synth_fintech_ledger",
+      "source_type": "synthetic",
+      "is_hard_negative": false
+    },
+    {
+      "family_id": "synth_hardneg_code_diff",
+      "source_type": "synthetic",
+      "is_hard_negative": true
+    },
+    {
+      "family_id": "synth_hardneg_compact_mobile_finance",
+      "source_type": "synthetic",
+      "is_hard_negative": true
+    },
+    {
+      "family_id": "synth_hardneg_editorial_serif",
+      "source_type": "synthetic",
+      "is_hard_negative": true
+    },
+    {
+      "family_id": "synth_hardware_showcase",
+      "source_type": "synthetic",
+      "is_hard_negative": false
+    },
+    {
+      "family_id": "synth_hospitality_booking",
+      "source_type": "synthetic",
+      "is_hard_negative": false
+    },
+    {
+      "family_id": "synth_logistics_fleet",
+      "source_type": "synthetic",
+      "is_hard_negative": false
+    },
+    {
+      "family_id": "synth_podcast_studio",
+      "source_type": "synthetic",
+      "is_hard_negative": false
+    },
+    {
+      "family_id": "synth_settings_forms",
+      "source_type": "synthetic",
+      "is_hard_negative": false
+    },
+    {
+      "family_id": "wild_ext_23b0ec4ce3",
+      "source_type": "wild_external",
+      "is_hard_negative": false
+    },
+    {
+      "family_id": "wild_ext_250835c452",
+      "source_type": "wild_external",
+      "is_hard_negative": false
+    },
+    {
+      "family_id": "wild_ext_3c66e5cc9e",
+      "source_type": "wild_external",
+      "is_hard_negative": false
+    },
+    {
+      "family_id": "wild_ext_3e133de015",
+      "source_type": "wild_external",
+      "is_hard_negative": false
+    },
+    {
+      "family_id": "wild_ext_3f4b8a4d1c",
+      "source_type": "wild_external",
+      "is_hard_negative": false
+    },
+    {
+      "family_id": "wild_ext_4d40be1082",
+      "source_type": "wild_external",
+      "is_hard_negative": false
+    },
+    {
+      "family_id": "wild_ext_7e1d0e42ee",
+      "source_type": "wild_external",
+      "is_hard_negative": false
+    },
+    {
+      "family_id": "wild_ext_a87a8e9df5",
+      "source_type": "wild_external",
+      "is_hard_negative": false
+    },
+    {
+      "family_id": "wild_ext_afb08b1908",
+      "source_type": "wild_external",
+      "is_hard_negative": false
+    },
+    {
+      "family_id": "wild_ext_b2335d9aa4",
+      "source_type": "wild_external",
+      "is_hard_negative": false
+    },
+    {
+      "family_id": "wild_ext_b53d40daf8",
+      "source_type": "wild_external",
+      "is_hard_negative": false
+    },
+    {
+      "family_id": "wild_ext_b91d6b078f",
+      "source_type": "wild_external",
+      "is_hard_negative": false
+    },
+    {
+      "family_id": "wild_ext_bab3c04544",
+      "source_type": "wild_external",
+      "is_hard_negative": false
+    },
+    {
+      "family_id": "wild_ext_bc72e1c986",
+      "source_type": "wild_external",
+      "is_hard_negative": false
+    },
+    {
+      "family_id": "wild_ext_bc80774081",
+      "source_type": "wild_external",
+      "is_hard_negative": false
+    },
+    {
+      "family_id": "wild_ext_bf688e0573",
+      "source_type": "wild_external",
+      "is_hard_negative": false
+    },
+    {
+      "family_id": "wild_ext_c596dc8d3f",
+      "source_type": "wild_external",
+      "is_hard_negative": false
+    },
+    {
+      "family_id": "wild_ext_ce56794005",
+      "source_type": "wild_external",
+      "is_hard_negative": false
+    },
+    {
+      "family_id": "wild_ext_d78f27b18d",
+      "source_type": "wild_external",
+      "is_hard_negative": false
+    },
+    {
+      "family_id": "wild_ext_da8a33ccc0",
+      "source_type": "wild_external",
+      "is_hard_negative": false
+    },
+    {
+      "family_id": "wild_ext_e260222fa4",
+      "source_type": "wild_external",
+      "is_hard_negative": false
+    },
+    {
+      "family_id": "wild_ext_e6226dc926",
+      "source_type": "wild_external",
+      "is_hard_negative": false
+    },
+    {
+      "family_id": "wild_ext_ec577c6a16",
+      "source_type": "wild_external",
+      "is_hard_negative": false
+    },
+    {
+      "family_id": "wild_ext_ef2dfe9b1d",
+      "source_type": "wild_external",
+      "is_hard_negative": false
+    },
+    {
+      "family_id": "wild_ext_f3023ef851",
+      "source_type": "wild_external",
+      "is_hard_negative": false
+    },
+    {
+      "family_id": "wild_ext_f632b1e79c",
+      "source_type": "wild_external",
+      "is_hard_negative": false
+    },
+    {
+      "family_id": "wild_ext_fac3b891d1",
+      "source_type": "wild_external",
+      "is_hard_negative": false
+    },
+    {
+      "family_id": "wild_ext_fe3d165511",
+      "source_type": "wild_external",
+      "is_hard_negative": false
+    },
+    {
+      "family_id": "wild_ext_fed8160e60",
+      "source_type": "wild_external",
+      "is_hard_negative": false
+    },
+    {
+      "family_id": "wild_oss_ai_startup_slop_landing",
+      "source_type": "wild_oss",
+      "is_hard_negative": false
+    },
+    {
+      "family_id": "wild_oss_blueprint_saas_panel",
+      "source_type": "wild_oss",
+      "is_hard_negative": false
+    },
+    {
+      "family_id": "wild_oss_checkout_form_cramped",
+      "source_type": "wild_oss",
+      "is_hard_negative": false
+    },
+    {
+      "family_id": "wild_oss_docs_sidebar_overflow",
+      "source_type": "wild_oss",
+      "is_hard_negative": false
+    },
+    {
+      "family_id": "wild_oss_editorial_blog_header",
+      "source_type": "wild_oss",
+      "is_hard_negative": false
+    },
+    {
+      "family_id": "wild_oss_fintech_wallet_mobile",
+      "source_type": "wild_oss",
+      "is_hard_negative": false
+    },
+    {
+      "family_id": "wild_oss_marketing_hero_clipped",
+      "source_type": "wild_oss",
+      "is_hard_negative": false
+    },
+    {
+      "family_id": "wild_oss_media_gallery_distorted",
+      "source_type": "wild_oss",
+      "is_hard_negative": false
+    },
+    {
+      "family_id": "wild_oss_onboarding_cards_ragged",
+      "source_type": "wild_oss",
+      "is_hard_negative": false
+    },
+    {
+      "family_id": "wild_oss_travel_booking_bar",
+      "source_type": "wild_oss",
+      "is_hard_negative": false
+    }
+  ],
+  "split_lock_sha256": "06024e2bc2609e40c9e60ea12fbca133cd6729ca79710781420cf806c36c7c19"
+}
