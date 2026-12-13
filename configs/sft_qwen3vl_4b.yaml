@@ -13,7 +13,7 @@ trust_remote_code: false
 # Dynamic-resolution ViT bounds matching PixelCritic 1440x900 -> 896x560 (~640 vision tokens)
 min_pixels: 200704
 max_pixels: 501760
-max_seq_len: 2048
+max_seq_len: 3584
 enable_thinking_in_fast: false
 
 # Multimodal + LLM LoRA (frozen vision encoder preserves pretrained OCR/spatial features)

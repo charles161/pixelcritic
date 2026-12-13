@@ -185,7 +185,7 @@ def test_all_four_yaml_configs_load_and_validate() -> None:
     assert sft_4b["lora"]["lora_dropout"] == pytest.approx(0.05)
     assert sft_4b["lora"]["freeze_vision_encoder"] is True
     assert sft_4b["lora"]["train_projector"] is True
-    assert sft_4b["max_seq_len"] == 2048
+    assert sft_4b["max_seq_len"] >= 3584
     assert sft_4b["training"]["learning_rate"] == pytest.approx(1.5e-4)
     assert sft_4b["training"]["epochs"] == 2
     assert sft_4b["training"]["effective_batch_size"] == 32
@@ -196,6 +196,7 @@ def test_all_four_yaml_configs_load_and_validate() -> None:
     assert sft_35["model_id"] == "Qwen/Qwen3.5-4B"
     assert sft_35["enable_thinking_in_fast"] is False
     # Apples-to-apples Phase 3A bake-off parity with Qwen3-VL-4B
+    assert sft_35["max_seq_len"] >= 3584
     assert sft_35["lora"]["r"] == sft_4b["lora"]["r"]
     assert sft_35["lora"]["lora_alpha"] == sft_4b["lora"]["lora_alpha"]
     assert sft_35["training"]["learning_rate"] == pytest.approx(sft_4b["training"]["learning_rate"])
@@ -204,6 +205,7 @@ def test_all_four_yaml_configs_load_and_validate() -> None:
     sft_2b = load_training_config(CONFIGS_DIR / "sft_qwen3vl_2b.yaml")
     assert sft_2b["stage"] == "sft"
     assert sft_2b["model_id"] == "Qwen/Qwen3-VL-2B-Instruct"
+    assert sft_2b["max_seq_len"] >= 3584
     assert sft_2b["lora"]["r"] == 32
     assert sft_2b["lora"]["lora_alpha"] == 64
     assert sft_2b["training"]["learning_rate"] == pytest.approx(2.0e-4)
@@ -222,7 +224,8 @@ def test_all_four_yaml_configs_load_and_validate() -> None:
     assert g["clip_high"] == pytest.approx(0.28)
     assert g["temperature"] == pytest.approx(0.85)
     assert g["top_p"] == pytest.approx(0.95)
-    assert g["max_new_tokens"] == 384
+    assert grpo_4b["max_prompt_len"] >= 2816
+    assert g["max_new_tokens"] >= 640
     assert g["save_steps"] == 50
     assert g["max_steps"] == 400
 

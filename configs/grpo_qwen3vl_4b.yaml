@@ -15,7 +15,7 @@ trust_remote_code: false
 
 min_pixels: 200704
 max_pixels: 501760
-max_prompt_len: 1792
+max_prompt_len: 2816
 enable_thinking_in_fast: false
 
 lora:
@@ -40,7 +40,7 @@ grpo:
   min_reward_std: 1.0e-6
   temperature: 0.85
   top_p: 0.95
-  max_new_tokens: 384
+  max_new_tokens: 640
   prompts_per_step: 4
   rollout_micro_batch_size: 2
   ppo_epochs: 1
