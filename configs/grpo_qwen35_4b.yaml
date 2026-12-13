@@ -1,0 +1,61 @@
+# Copyright 2026 PixelCritic Contributors
+# Licensed under the Apache License, Version 2.0
+#
+# Stage-2 Online GSPO + DAPO RLVR Configuration: Locked Phase 3A Winner (Qwen/Qwen3.5-4B)
+
+stage: grpo
+run_name: pixelcritic_grpo_qwen35_4b
+model_id: Qwen/Qwen3.5-4B
+sft_adapter_path: null
+# Merge SFT LoRA into base before RLVR so model.disable_adapter() yields exact pi_ref = pi_SFT
+merge_sft_before_rl: true
+dtype: bfloat16
+attn_implementation: sdpa
+trust_remote_code: false
+
+min_pixels: 200704
+max_pixels: 501760
+max_prompt_len: 2816
+enable_thinking_in_fast: false
+
+lora:
+  r: 32
+  lora_alpha: 64
+  lora_dropout: 0.05
+  bias: none
+  train_projector: true
+  freeze_vision_encoder: true
+
+grpo:
+  group_size: 4
+  auto_group_size_80gb: 8
+  learning_rate: 5.0e-6
+  min_lr_ratio: 0.1
+  warmup_ratio: 0.05
+  weight_decay: 0.01
+  max_grad_norm: 1.0
+  kl_beta: 0.02
+  clip_low: 0.20
+  clip_high: 0.28
+  min_reward_std: 1.0e-6
+  temperature: 0.85
+  top_p: 0.95
+  max_new_tokens: 640
+  prompts_per_step: 4
+  rollout_micro_batch_size: 1
+  ppo_epochs: 1
+  epochs: 1
+  max_steps: 400
+  gradient_checkpointing: true
+  seed: 42
+  log_steps: 5
+  save_steps: 50
+  keep_last_checkpoints: 4
+  playwright_workers: 4
+  playwright_timeout_ms: 5000
+  reward_weights:
+    format: 0.15
+    loc_iou: 0.25
+    class_f1_fp: 0.20
+    playwright_fix_pass: 0.30
+    taste_calib: 0.10
