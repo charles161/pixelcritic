@@ -410,6 +410,7 @@ class GRPOConfig:
     ppo_epochs: int = 1
     epochs: int = 1
     max_steps: int = 400
+    lr_total_steps: int | None = None
     max_samples: int | None = None
     gradient_checkpointing: bool = True
     seed: int = 42
@@ -421,6 +422,7 @@ class GRPOConfig:
     sync_dir: str | None = None
     resume: bool = False
     resume_from: str | None = None
+    init_rl_adapter: str | None = None
 
     @classmethod
     def from_yaml_and_args(
@@ -458,7 +460,11 @@ class GRPOConfig:
             trust_remote_code=bool(base.get("trust_remote_code", False)),
             min_pixels=base.get("min_pixels", 200704),
             max_pixels=base.get("max_pixels", 501760),
-            max_prompt_len=int(base.get("max_prompt_len", 1792)),
+            max_prompt_len=int(
+                args.max_prompt_len
+                if getattr(args, "max_prompt_len", None) is not None
+                else base.get("max_prompt_len", 1792)
+            ),
             enable_thinking_in_fast=bool(base.get("enable_thinking_in_fast", False)),
             lora_r=int(lora.get("r", 32)),
             lora_alpha=int(lora.get("lora_alpha", 64)),
@@ -481,7 +487,11 @@ class GRPOConfig:
             kl_beta=float(args.kl_beta if args.kl_beta is not None else grpo.get("kl_beta", 0.02)),
             clip_low=float(grpo.get("clip_low", 0.20)),
             clip_high=float(grpo.get("clip_high", 0.28)),
-            min_reward_std=float(grpo.get("min_reward_std", 1e-6)),
+            min_reward_std=float(
+                args.min_reward_std
+                if getattr(args, "min_reward_std", None) is not None
+                else grpo.get("min_reward_std", 1e-6)
+            ),
             temperature=float(
                 args.temperature if args.temperature is not None else grpo.get("temperature", 0.85)
             ),
@@ -496,11 +506,24 @@ class GRPOConfig:
                 if args.prompts_per_step is not None
                 else grpo.get("prompts_per_step", 4)
             ),
-            rollout_micro_batch_size=int(grpo.get("rollout_micro_batch_size", 2)),
+            rollout_micro_batch_size=int(
+                args.rollout_micro_batch_size
+                if getattr(args, "rollout_micro_batch_size", None) is not None
+                else grpo.get("rollout_micro_batch_size", 2)
+            ),
             ppo_epochs=int(grpo.get("ppo_epochs", 1)),
             epochs=int(args.epochs if args.epochs is not None else grpo.get("epochs", 1)),
             max_steps=int(
                 args.max_steps if args.max_steps is not None else grpo.get("max_steps", 400)
+            ),
+            lr_total_steps=(
+                int(args.lr_total_steps)
+                if getattr(args, "lr_total_steps", None) is not None
+                else (
+                    int(grpo["lr_total_steps"])
+                    if grpo.get("lr_total_steps") is not None
+                    else None
+                )
             ),
             max_samples=int(args.max_samples) if args.max_samples is not None else None,
             gradient_checkpointing=bool(grpo.get("gradient_checkpointing", True)),
@@ -521,6 +544,9 @@ class GRPOConfig:
             sync_dir=str(args.sync_dir) if args.sync_dir else None,
             resume=bool(args.resume),
             resume_from=str(args.resume_from) if args.resume_from else None,
+            init_rl_adapter=(
+                str(args.init_rl_adapter) if getattr(args, "init_rl_adapter", None) else None
+            ),
         )
 
 
@@ -578,6 +604,28 @@ def _slice_vlm_inputs(
     return sliced
 
 
+def _set_model_use_cache(model: Any, enabled: bool) -> None:
+    """Toggle ``use_cache`` on both top-level and composite text_config (Qwen3-VL / Qwen3.5)."""
+    seen: set[int] = set()
+    candidates: list[Any] = [model]
+    if hasattr(model, "get_base_model"):
+        try:
+            candidates.append(model.get_base_model())
+        except Exception:
+            pass
+    for obj in candidates:
+        if obj is None or id(obj) in seen:
+            continue
+        seen.add(id(obj))
+        cfg = getattr(obj, "config", None)
+        if cfg is not None:
+            if hasattr(cfg, "use_cache"):
+                cfg.use_cache = bool(enabled)
+            text_cfg = getattr(cfg, "text_config", None)
+            if text_cfg is not None and hasattr(text_cfg, "use_cache"):
+                text_cfg.use_cache = bool(enabled)
+
+
 def _compute_completion_logprobs(
     model: Any,
     full_inputs: dict[str, Any],
@@ -598,16 +646,24 @@ def _compute_completion_logprobs(
     device_type = completion_ids.device.type
     with torch.amp.autocast(device_type=device_type, dtype=torch.bfloat16, enabled=use_bf16):
         try:
-            outputs = model(**full_inputs, logits_to_keep=comp_len + 1)
+            outputs = model(**full_inputs, logits_to_keep=comp_len + 1, use_cache=False)
             logits = outputs.logits
             if int(logits.shape[1]) == comp_len + 1:
                 comp_logits = logits[:, :-1, :].float()
             else:
                 comp_logits = logits[:, prompt_len - 1 : prompt_len + comp_len - 1, :].float()
         except TypeError:
-            outputs = model(**full_inputs)
-            logits = outputs.logits
-            comp_logits = logits[:, prompt_len - 1 : prompt_len + comp_len - 1, :].float()
+            try:
+                outputs = model(**full_inputs, logits_to_keep=comp_len + 1)
+                logits = outputs.logits
+                if int(logits.shape[1]) == comp_len + 1:
+                    comp_logits = logits[:, :-1, :].float()
+                else:
+                    comp_logits = logits[:, prompt_len - 1 : prompt_len + comp_len - 1, :].float()
+            except TypeError:
+                outputs = model(**full_inputs)
+                logits = outputs.logits
+                comp_logits = logits[:, prompt_len - 1 : prompt_len + comp_len - 1, :].float()
 
     bsz, seq_len, vocab_size = comp_logits.shape
     neg_logp = F.cross_entropy(
@@ -682,6 +738,8 @@ def _save_grpo_checkpoint(
         "model_id": cfg.model_id,
         "sft_adapter": cfg.sft_adapter,
         "merge_sft_before_rl": bool(cfg.merge_sft_before_rl),
+        "learning_rate": float(cfg.learning_rate),
+        "lr_total_steps": cfg.lr_total_steps,
         "metrics_tail": metrics_history[-20:],
     }
     (tmp_dir / "trainer_state.json").write_text(
@@ -790,6 +848,16 @@ def run_grpo(cfg: GRPOConfig) -> dict[str, Any]:
     if resume_ckpt is not None:
         print(f"[grpo] Resuming RLVR LoRA adapter from {resume_ckpt}", flush=True)
         model = PeftModel.from_pretrained(base_model, str(resume_ckpt), is_trainable=True)
+    elif cfg.init_rl_adapter:
+        init_path = Path(cfg.init_rl_adapter)
+        if not init_path.is_dir():
+            raise FileNotFoundError(f"--init-rl-adapter not found: {init_path}")
+        print(
+            f"[grpo] Initializing fresh RLVR pass from existing RLVR adapter {init_path} "
+            "(fresh optimizer & step=0, exact pi_ref preserved)",
+            flush=True,
+        )
+        model = PeftModel.from_pretrained(base_model, str(init_path), is_trainable=True)
     elif cfg.sft_adapter and not cfg.merge_sft_before_rl:
         print(f"[grpo] Continuing Stage-1 SFT LoRA directly from {cfg.sft_adapter}", flush=True)
         model = PeftModel.from_pretrained(base_model, cfg.sft_adapter, is_trainable=True)
@@ -885,11 +953,17 @@ def run_grpo(cfg: GRPOConfig) -> dict[str, Any]:
     eos_token_ids = _resolve_eos_token_ids(tokenizer)
 
     total_steps = int(cfg.max_steps)
-    warmup_steps = int(round(total_steps * cfg.warmup_ratio))
+    lr_schedule_steps = max(
+        1,
+        int(cfg.lr_total_steps) if cfg.lr_total_steps is not None else total_steps,
+    )
+    warmup_steps = int(round(lr_schedule_steps * cfg.warmup_ratio))
     micro_bs = max(1, min(cfg.rollout_micro_batch_size, group_size))
 
     print(
-        f"[grpo] Starting live {cfg.playwright_workers}-worker Playwright BrowserPool...",
+        f"[grpo] Starting live {cfg.playwright_workers}-worker Playwright BrowserPool "
+        f"(total_steps={total_steps}, lr_schedule_steps={lr_schedule_steps}, micro_bs={micro_bs}, "
+        f"max_prompt_len={cfg.max_prompt_len}, max_new_tokens={cfg.max_new_tokens})...",
         flush=True,
     )
     pool = BrowserPool(
@@ -898,6 +972,10 @@ def run_grpo(cfg: GRPOConfig) -> dict[str, Any]:
     )
 
     t_start = time.perf_counter()
+    current_epoch = start_epoch
+    current_prompt_cursor = resume_cursor
+    last_saved_step = global_step if resume_ckpt is not None else -1
+    skipped_long_prompts = 0
     try:
         optimizer.zero_grad(set_to_none=True)
         accum_prompts = 0
@@ -914,10 +992,20 @@ def run_grpo(cfg: GRPOConfig) -> dict[str, Any]:
             indices = prompts.ordered_indices_for_epoch(epoch=epoch)
             start_pos = resume_cursor if epoch == start_epoch else 0
             resume_cursor = 0
+            current_epoch = epoch
+            current_prompt_cursor = start_pos
 
             for cursor_pos in range(start_pos, len(indices)):
                 if reached_max:
                     break
+
+                next_cursor = cursor_pos + 1
+                if next_cursor >= len(indices):
+                    current_epoch = epoch + 1
+                    current_prompt_cursor = 0
+                else:
+                    current_epoch = epoch
+                    current_prompt_cursor = next_cursor
 
                 record: GRPOPromptRecord = prompts[indices[cursor_pos]]
                 pil_image = decode_image_bytes(record.image_bytes)
@@ -942,17 +1030,18 @@ def run_grpo(cfg: GRPOConfig) -> dict[str, Any]:
                 )
                 prompt_len = int(gen_inputs["input_ids"].shape[1])
                 if prompt_len > cfg.max_prompt_len:
+                    skipped_long_prompts += 1
                     continue
 
                 gen_inputs = {
                     k: v.to(device) if hasattr(v, "to") else v for k, v in gen_inputs.items()
                 }
 
-                # 1. Batched G-rollout sampling
+                # 1. Batched G-rollout sampling (use_cache=True across top & text configs!)
+                # Use torch.no_grad() (NOT inference_mode) so generated_ids can enter autograd cleanly.
                 model.eval()
-                if hasattr(model, "config"):
-                    model.config.use_cache = True
-                with torch.inference_mode():
+                _set_model_use_cache(model, True)
+                with torch.no_grad():
                     generated_ids = model.generate(
                         **gen_inputs,
                         max_new_tokens=cfg.max_new_tokens,
@@ -960,10 +1049,13 @@ def run_grpo(cfg: GRPOConfig) -> dict[str, Any]:
                         temperature=cfg.temperature,
                         top_p=cfg.top_p,
                         pad_token_id=pad_token_id,
+                        use_cache=True,
                     )
+                generated_ids = generated_ids.detach().clone()
 
-                completion_ids = generated_ids[:, prompt_len:]
+                completion_ids = generated_ids[:, prompt_len:].clone()
                 if int(completion_ids.shape[1]) == 0:
+                    del gen_inputs, generated_ids, completion_ids
                     continue
 
                 completions = processor.batch_decode(
@@ -984,6 +1076,7 @@ def run_grpo(cfg: GRPOConfig) -> dict[str, Any]:
                 )
                 if skipped:
                     skipped_zero_var_groups += 1
+                    del gen_inputs, generated_ids, completion_ids
                     continue
 
                 completion_mask = _build_completion_mask_torch(
@@ -1008,8 +1101,7 @@ def run_grpo(cfg: GRPOConfig) -> dict[str, Any]:
                         full_inputs[tt_key] = torch.cat([gen_inputs[tt_key], tt_pad], dim=1)
 
                 # 4. Precompute log_pi_old and log_pi_ref (via model.disable_adapter(), 0 extra VRAM)
-                if hasattr(model, "config"):
-                    model.config.use_cache = False
+                _set_model_use_cache(model, False)
                 old_chunks: list[Any] = []
                 ref_chunks: list[Any] = []
                 with torch.no_grad():
@@ -1064,12 +1156,25 @@ def run_grpo(cfg: GRPOConfig) -> dict[str, Any]:
                             step_policy_losses.append(mb_stats["policy_loss"])
                             step_clip_fracs.append(mb_stats["clip_fraction"])
 
+                del (
+                    gen_inputs,
+                    full_inputs,
+                    generated_ids,
+                    completion_ids,
+                    completion_mask,
+                    token_logp_old,
+                    token_logp_ref,
+                    adv_tensor,
+                    old_chunks,
+                    ref_chunks,
+                )
+
                 accum_prompts += 1
 
                 if accum_prompts >= cfg.prompts_per_step:
                     lr_now = compute_cosine_lr(
                         global_step,
-                        total_steps,
+                        lr_schedule_steps,
                         cfg.learning_rate,
                         warmup_steps,
                         min_lr_ratio=cfg.min_lr_ratio,
@@ -1080,6 +1185,8 @@ def run_grpo(cfg: GRPOConfig) -> dict[str, Any]:
                     torch.nn.utils.clip_grad_norm_(trainable_params, cfg.max_grad_norm)
                     optimizer.step()
                     optimizer.zero_grad(set_to_none=True)
+                    if device.type == "cuda":
+                        torch.cuda.empty_cache()
 
                     global_step += 1
                     accum_prompts = 0
@@ -1131,6 +1238,7 @@ def run_grpo(cfg: GRPOConfig) -> dict[str, Any]:
                             sum(step_clip_fracs) / max(1, len(step_clip_fracs)), 4
                         ),
                         "skipped_zero_var_groups": skipped_zero_var_groups,
+                        "skipped_long_prompts": skipped_long_prompts,
                         "vram_gb": round(vram_gb, 2),
                         "elapsed_s": round(time.perf_counter() - t_start, 2),
                     }
@@ -1139,13 +1247,14 @@ def run_grpo(cfg: GRPOConfig) -> dict[str, Any]:
 
                     if global_step % cfg.log_steps == 0 or global_step == 1 or global_step == total_steps:
                         print(
-                            f"[grpo] step={global_step}/{total_steps} R={rec['mean_reward']:.3f} "
+                            f"[grpo] step={global_step}/{total_steps} (sched={lr_schedule_steps}) "
+                            f"lr={lr_now:.2e} R={rec['mean_reward']:.3f} "
                             f"(fmt={rec['r_format']:.2f} iou={rec['r_loc_iou']:.2f} "
                             f"cls={rec['r_class_f1_fp']:.2f} fix={rec['r_playwright_fix_pass']:.2f} "
                             f"taste={rec['r_taste_calib']:.2f}) "
                             f"hack={rec['anti_hack_rate']:.3f} cleanFP={rec['clean_fp_rate']:.3f} "
                             f"kl={rec['kl']:.4f} skip0v={skipped_zero_var_groups} "
-                            f"vram={vram_gb:.2f}GB",
+                            f"vram={vram_gb:.2f}GB elapsed={rec['elapsed_s']:.0f}s",
                             flush=True,
                         )
 
@@ -1158,8 +1267,8 @@ def run_grpo(cfg: GRPOConfig) -> dict[str, Any]:
                         saved_path = _save_grpo_checkpoint(
                             output_dir=output_dir,
                             step=global_step,
-                            epoch=epoch,
-                            prompt_cursor=cursor_pos + 1,
+                            epoch=current_epoch,
+                            prompt_cursor=current_prompt_cursor,
                             skipped_zero_var_groups=skipped_zero_var_groups,
                             model=model,
                             processor=processor,
@@ -1168,26 +1277,31 @@ def run_grpo(cfg: GRPOConfig) -> dict[str, Any]:
                             metrics_history=metrics_history,
                             metrics_path=metrics_path,
                         )
+                        last_saved_step = global_step
                         print(f"[grpo] Saved checkpoint -> {saved_path}", flush=True)
 
                     if global_step >= total_steps:
                         reached_max = True
                         break
 
-        # Save final checkpoint + canonical final_adapter directory.
-        final_ckpt = _save_grpo_checkpoint(
-            output_dir=output_dir,
-            step=global_step,
-            epoch=cfg.epochs,
-            prompt_cursor=0,
-            skipped_zero_var_groups=skipped_zero_var_groups,
-            model=model,
-            processor=processor,
-            optimizer=optimizer,
-            cfg=cfg,
-            metrics_history=metrics_history,
-            metrics_path=metrics_path,
-        )
+        # Save final checkpoint (preserving exact mid-epoch resume cursor) + canonical final_adapter.
+        existing_final = output_dir / f"checkpoint-{global_step}"
+        if last_saved_step == global_step and existing_final.is_dir():
+            final_ckpt = existing_final
+        else:
+            final_ckpt = _save_grpo_checkpoint(
+                output_dir=output_dir,
+                step=global_step,
+                epoch=current_epoch,
+                prompt_cursor=current_prompt_cursor,
+                skipped_zero_var_groups=skipped_zero_var_groups,
+                model=model,
+                processor=processor,
+                optimizer=optimizer,
+                cfg=cfg,
+                metrics_history=metrics_history,
+                metrics_path=metrics_path,
+            )
         final_adapter_dir = output_dir / "final_adapter"
         if final_adapter_dir.exists():
             shutil.rmtree(final_adapter_dir)
@@ -1202,8 +1316,12 @@ def run_grpo(cfg: GRPOConfig) -> dict[str, Any]:
             "model_id": cfg.model_id,
             "sft_adapter": cfg.sft_adapter,
             "steps": global_step,
+            "lr_total_steps": lr_schedule_steps,
+            "epoch": current_epoch,
+            "prompt_cursor": current_prompt_cursor,
             "group_size": group_size,
             "skipped_zero_var_groups": skipped_zero_var_groups,
+            "skipped_long_prompts": skipped_long_prompts,
             "final_checkpoint": str(final_ckpt),
             "final_adapter": str(final_adapter_dir),
             "elapsed_s": round(time.perf_counter() - t_start, 2),
@@ -1236,10 +1354,29 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--max-samples", type=int, default=None, help="Cap GRPO prompt count")
     parser.add_argument("--epochs", type=int, default=None, help="Number of RLVR epochs")
     parser.add_argument("--max-steps", type=int, default=None, help="Max policy optimizer steps")
+    parser.add_argument(
+        "--lr-total-steps",
+        type=int,
+        default=None,
+        help="Total cosine LR schedule horizon across chunked runs (defaults to --max-steps)",
+    )
     parser.add_argument("--group-size", type=int, default=None, help="Rollouts G per prompt")
     parser.add_argument("--prompts-per-step", type=int, default=None, help="Prompts per update")
+    parser.add_argument(
+        "--rollout-micro-batch-size",
+        type=int,
+        default=None,
+        help="Micro-batch size for log-prob forward/backward over G rollouts",
+    )
+    parser.add_argument("--max-prompt-len", type=int, default=None, help="Max prompt token length")
     parser.add_argument("--lr", type=float, default=None, help="Peak RLVR learning rate")
     parser.add_argument("--kl-beta", type=float, default=None, help="Reverse-KL coefficient")
+    parser.add_argument(
+        "--min-reward-std",
+        type=float,
+        default=None,
+        help="DAPO dynamic sampling minimum reward std threshold",
+    )
     parser.add_argument("--temperature", type=float, default=None, help="Sampling temperature")
     parser.add_argument("--max-new-tokens", type=int, default=None, help="Max completion tokens")
     parser.add_argument("--playwright-workers", type=int, default=None, help="Chromium pool size")
@@ -1257,6 +1394,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=str,
         default=None,
         help="Explicit checkpoint directory to resume from",
+    )
+    parser.add_argument(
+        "--init-rl-adapter",
+        type=str,
+        default=None,
+        help="Initialize RLVR LoRA weights from a prior RLVR adapter with fresh optimizer & step=0",
     )
     return parser
 

@@ -21,7 +21,7 @@ enable_thinking_in_fast: false
 lora:
   r: 32
   lora_alpha: 64
-  lora_dropout: 0.05
+  lora_dropout: 0.0
   bias: none
   train_projector: true
   freeze_vision_encoder: true

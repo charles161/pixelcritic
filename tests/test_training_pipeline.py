@@ -1367,4 +1367,462 @@ def test_sft_chunked_resume_preserves_cursor_and_smooth_cosine_lr(
         assert m["lr"] == pytest.approx(exp_lr, rel=1e-5)
 
 
+def test_grpo_qwen35_yaml_zero_lora_dropout() -> None:
+    """Qwen3.5-4B GRPO config must use lora_dropout=0.0 to avoid eval/train ratio noise."""
+    grpo_35 = load_training_config(CONFIGS_DIR / "grpo_qwen35_4b.yaml")
+    assert grpo_35["stage"] == "grpo"
+    assert grpo_35["model_id"] == "Qwen/Qwen3.5-4B"
+    assert grpo_35["merge_sft_before_rl"] is True
+    assert grpo_35["enable_thinking_in_fast"] is False
+    assert grpo_35["lora"]["lora_dropout"] == pytest.approx(0.0)
+
+
+def test_grpo_chunked_resume_use_cache_and_smooth_cosine_lr(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Chunked GRPO (--max-steps + --lr-total-steps + --resume) preserves mid-epoch cursor,
+    smooth cosine LR, and toggles use_cache on both config and config.text_config."""
+    import contextlib
+    import sys
+    import types
+
+    torch = pytest.importorskip("torch")
+    import pixelcritic.training.train_grpo as train_grpo_mod
+    from pixelcritic.oracle.reward_server import RewardBreakdown
+
+    # Build a 4-row GRPO prompt shard
+    img_bytes = _make_jpeg_bytes()
+    clean_json = _make_clean_assistant_json()
+    rows = []
+    for i in range(4):
+        rows.append(
+            {
+                "case_id": f"grpo_chunk_{i:02d}",
+                "stream": "stream_a",
+                "family_id": f"fam_{i}",
+                "viewport": "desktop",
+                "mode": "FAST",
+                "dom_mode": "full",
+                "dom_json": '{"vp":{"k":"desktop"}}',
+                "image_bytes": img_bytes,
+                "assistant_text": clean_json,
+                "verdict": "clean",
+                "categories": [],
+                "is_hard_negative": False,
+                "gt_scores_json": json.dumps(
+                    {"visual_craft": 9.3, "usability_a11y": 9.5, "anti_slop": 9.4}
+                ),
+                "phash64_hex": f"{i:016x}",
+                "roundtrip_verified": True,
+                "html": "<html><body><h1>Clean</h1></body></html>",
+                "gt_output_json": clean_json,
+            }
+        )
+    data_path = tmp_path / "grpo_prompts.parquet"
+    pq.write_table(pa.Table.from_pylist(rows), data_path)
+    out_dir = tmp_path / "grpo_out"
+
+    use_cache_events: list[tuple[str, bool, bool, bool | None]] = []
+    mm_tt_shapes: list[tuple[int, int]] = []
+
+    class _TinyCompositeVLM(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.config = type(
+                "Cfg",
+                (),
+                {
+                    "use_cache": False,
+                    "text_config": type("TextCfg", (), {"use_cache": False})(),
+                },
+            )()
+            self.embed = torch.nn.Embedding(64, 16)
+            self.q_proj = torch.nn.Linear(16, 16)
+            self.lm_head = torch.nn.Linear(16, 64)
+            self._adapter_disabled = False
+
+        def get_base_model(self) -> Any:
+            return self
+
+        @contextlib.contextmanager
+        def disable_adapter(self) -> Any:
+            prev = self._adapter_disabled
+            self._adapter_disabled = True
+            try:
+                yield
+            finally:
+                self._adapter_disabled = prev
+
+        def save_pretrained(self, save_dir: str | Path) -> None:
+            Path(save_dir).mkdir(parents=True, exist_ok=True)
+            (Path(save_dir) / "adapter_config.json").write_text('{"r": 4}\n', encoding="utf-8")
+            torch.save(self.state_dict(), Path(save_dir) / "adapter_weights.pt")
+
+        def generate(self, input_ids: Any, **kwargs: Any) -> Any:
+            use_cache_events.append(
+                (
+                    "generate",
+                    bool(self.config.use_cache),
+                    bool(self.config.text_config.use_cache),
+                    kwargs.get("use_cache"),
+                )
+            )
+            bsz = int(input_ids.shape[0])
+            comp = torch.tensor([[11, 12, 2], [13, 14, 2]][:bsz], dtype=torch.long, device=input_ids.device)
+            return torch.cat([input_ids, comp], dim=1)
+
+        def forward(
+            self,
+            input_ids: Any = None,
+            attention_mask: Any = None,
+            mm_token_type_ids: Any = None,
+            logits_to_keep: int | None = None,
+            use_cache: bool | None = None,
+            **kwargs: Any,
+        ) -> Any:
+            use_cache_events.append(
+                (
+                    "forward",
+                    bool(self.config.use_cache),
+                    bool(self.config.text_config.use_cache),
+                    use_cache,
+                )
+            )
+            if mm_token_type_ids is not None:
+                mm_tt_shapes.append(tuple(int(x) for x in mm_token_type_ids.shape))
+                assert mm_token_type_ids.shape == input_ids.shape
+            h = self.embed(input_ids)
+            if not self._adapter_disabled:
+                h = h + 0.1 * self.q_proj(h)
+            logits = self.lm_head(h)
+            if logits_to_keep is not None:
+                logits = logits[:, -int(logits_to_keep) :, :]
+            return type("Out", (), {"logits": logits})()
+
+    # Stub peft if needed or monkeypatch PeftModel cleanly inside module
+    peft_stub = types.ModuleType("peft")
+
+    class _StubLoraConfig:
+        def __init__(self, **kwargs: Any) -> None:
+            self.kwargs = kwargs
+
+    class _StubPeftModel:
+        @staticmethod
+        def from_pretrained(base: Any, ckpt_dir: str, is_trainable: bool = True) -> Any:
+            weights_path = Path(ckpt_dir) / "adapter_weights.pt"
+            if weights_path.is_file():
+                base.load_state_dict(torch.load(weights_path, map_location="cpu", weights_only=True))
+            return base
+
+    peft_stub.LoraConfig = _StubLoraConfig  # type: ignore[attr-defined]
+    peft_stub.PeftModel = _StubPeftModel  # type: ignore[attr-defined]
+    peft_stub.get_peft_model = lambda base, cfg: base  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "peft", peft_stub)
+
+    class _TinyTok:
+        pad_token_id = 0
+        eos_token_id = 2
+        padding_side = "left"
+
+    class _TinyProc:
+        def __init__(self) -> None:
+            self.tokenizer = _TinyTok()
+
+        def apply_chat_template(
+            self,
+            messages: list[dict[str, Any]],
+            *,
+            tokenize: bool = False,
+            add_generation_prompt: bool = False,
+            enable_thinking: bool = False,
+        ) -> str:
+            return "sys usr"
+
+        def __call__(
+            self,
+            *,
+            text: list[str],
+            images: list[Any],
+            padding: bool = True,
+            return_tensors: str = "pt",
+        ) -> dict[str, Any]:
+            bsz = len(text)
+            ids = torch.full((bsz, 5), 7, dtype=torch.long)
+            attn = torch.ones((bsz, 5), dtype=torch.long)
+            mm_tt = torch.tensor([[0, 1, 1, 0, 0]] * bsz, dtype=torch.long)
+            return {"input_ids": ids, "attention_mask": attn, "mm_token_type_ids": mm_tt}
+
+        def batch_decode(self, ids: Any, **kwargs: Any) -> list[str]:
+            return ["good", "bad"][: int(ids.shape[0])]
+
+        def save_pretrained(self, save_dir: str | Path) -> None:
+            Path(save_dir).mkdir(parents=True, exist_ok=True)
+            (Path(save_dir) / "processor_stub.json").write_text("{}", encoding="utf-8")
+
+    class _DummyPool:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
+    def _fake_score_rollouts(pool: Any, record: Any, completions: Sequence[str]) -> Any:
+        bds = [
+            RewardBreakdown(
+                total=1.0,
+                r_format=1.0,
+                r_loc_iou=1.0,
+                r_class_f1_fp=1.0,
+                r_playwright_fix_pass=1.0,
+                r_taste_calib=1.0,
+                parse_ok=True,
+                anti_hack_triggered=False,
+                verification=None,
+                notes=[],
+            ),
+            RewardBreakdown(
+                total=0.2,
+                r_format=1.0,
+                r_loc_iou=0.0,
+                r_class_f1_fp=0.0,
+                r_playwright_fix_pass=0.0,
+                r_taste_calib=0.5,
+                parse_ok=True,
+                anti_hack_triggered=False,
+                verification=None,
+                notes=[],
+            ),
+        ][: len(completions)]
+        return train_grpo_mod.PromptRolloutTelemetry(
+            case_id=record.case_id,
+            is_clean_prompt=True,
+            rewards=[b.total for b in bds],
+            breakdowns=bds,
+            mean_reward=0.6,
+            reward_std=0.4,
+            r_format=1.0,
+            r_loc_iou=0.5,
+            r_class_f1_fp=0.5,
+            r_playwright_fix_pass=0.5,
+            r_taste_calib=0.75,
+            parse_ok_rate=1.0,
+            anti_hack_rate=0.0,
+            clean_fp_count=1,
+            clean_rollout_count=2,
+        )
+
+    monkeypatch.setattr(
+        train_grpo_mod,
+        "load_vlm_model_and_processor",
+        lambda *a, **kw: (_TinyCompositeVLM(), _TinyProc()),
+    )
+    monkeypatch.setattr(train_grpo_mod, "BrowserPool", _DummyPool)
+    monkeypatch.setattr(train_grpo_mod, "score_prompt_rollouts", _fake_score_rollouts)
+
+    # Chunk 1: steps 0 -> 1 out of 2-step cosine schedule (1 prompt per step, 1 epoch of 4 prompts)
+    args1 = build_grpo_parser().parse_args(
+        [
+            "--model-id",
+            "tiny-vlm",
+            "--data-dir",
+            str(data_path),
+            "--output-dir",
+            str(out_dir),
+            "--epochs",
+            "1",
+            "--group-size",
+            "2",
+            "--prompts-per-step",
+            "1",
+            "--rollout-micro-batch-size",
+            "1",
+            "--max-prompt-len",
+            "128",
+            "--lr",
+            "1e-4",
+            "--lr-total-steps",
+            "2",
+            "--max-steps",
+            "1",
+            "--save-steps",
+            "1",
+            "--log-steps",
+            "1",
+            "--seed",
+            "42",
+        ]
+    )
+    cfg1 = GRPOConfig.from_yaml_and_args(None, args1)
+    cfg1.gradient_checkpointing = False
+    cfg1.warmup_ratio = 0.0
+    sum1 = train_grpo_mod.run_grpo(cfg1)
+    assert sum1["steps"] == 1
+
+    # Verify use_cache was True on BOTH config & text_config during generate, False during forward!
+    gen_events = [e for e in use_cache_events if e[0] == "generate"]
+    fwd_events = [e for e in use_cache_events if e[0] == "forward"]
+    assert gen_events and all(e[1] is True and e[2] is True and e[3] is True for e in gen_events)
+    assert fwd_events and all(e[1] is False and e[2] is False for e in fwd_events)
+    assert mm_tt_shapes and all(s == (1, 8) for s in mm_tt_shapes)
+
+    # Critical cursor check: checkpoint-1 MUST NOT be overwritten with epoch=1, prompt_cursor=0!
+    state1 = json.loads((out_dir / "checkpoint-1" / "trainer_state.json").read_text(encoding="utf-8"))
+    assert state1["step"] == 1
+    assert state1["epoch"] == 0
+    assert state1["prompt_cursor"] == 1
+
+    # Chunk 2: resume from checkpoint-1 -> steps 1 -> 2 across remaining prompts
+    args2 = build_grpo_parser().parse_args(
+        [
+            "--model-id",
+            "tiny-vlm",
+            "--data-dir",
+            str(data_path),
+            "--output-dir",
+            str(out_dir),
+            "--epochs",
+            "1",
+            "--group-size",
+            "2",
+            "--prompts-per-step",
+            "1",
+            "--rollout-micro-batch-size",
+            "1",
+            "--max-prompt-len",
+            "128",
+            "--lr",
+            "1e-4",
+            "--lr-total-steps",
+            "2",
+            "--max-steps",
+            "2",
+            "--save-steps",
+            "1",
+            "--log-steps",
+            "1",
+            "--seed",
+            "42",
+            "--resume",
+        ]
+    )
+    cfg2 = GRPOConfig.from_yaml_and_args(None, args2)
+    cfg2.gradient_checkpointing = False
+    cfg2.warmup_ratio = 0.0
+    sum2 = train_grpo_mod.run_grpo(cfg2)
+    assert sum2["steps"] == 2
+
+    metrics = [
+        json.loads(line)
+        for line in (out_dir / "metrics.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert [m["step"] for m in metrics] == [1, 2]
+    expected_lrs = [compute_cosine_lr(s, 2, 1e-4, warmup_steps=0, min_lr_ratio=0.1) for s in range(2)]
+    for m, exp_lr in zip(metrics, expected_lrs):
+        assert m["lr"] == pytest.approx(exp_lr, rel=1e-5)
+
+
+def test_colab_eval_adapter_stacked_sft_and_rlvr_merge(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """colab_eval_adapter must support --sft-adapter merged first, then --lora-adapter (RLVR)."""
+    import importlib.util
+    import sys
+    import types
+
+    pytest.importorskip("torch")
+
+    script_path = REPO_ROOT / "scripts" / "colab_eval_adapter.py"
+    spec = importlib.util.spec_from_file_location("colab_eval_adapter", script_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    sft_dir = tmp_path / "sft_adapter"
+    rlvr_dir = tmp_path / "rlvr_adapter"
+    sft_dir.mkdir()
+    rlvr_dir.mkdir()
+
+    # Parser must accept --sft-adapter alongside --lora-adapter
+    parsed = mod.build_arg_parser().parse_args(
+        [
+            "--base-model",
+            "Qwen/Qwen3.5-4B",
+            "--sft-adapter",
+            str(sft_dir),
+            "--lora-adapter",
+            str(rlvr_dir),
+            "--inputs-tar",
+            str(tmp_path / "inputs.tar.gz"),
+            "--out-preds",
+            str(tmp_path / "preds.jsonl"),
+            "--out-latency",
+            str(tmp_path / "lat.json"),
+        ]
+    )
+    assert parsed.sft_adapter == str(sft_dir)
+    assert parsed.lora_adapter == str(rlvr_dir)
+
+    events: list[str] = []
+
+    class _FakeBase:
+        def __init__(self) -> None:
+            self.config = type("Cfg", (), {"use_cache": False})()
+            self.generation_config = None
+
+        def eval(self) -> None:
+            pass
+
+        def to(self, dev: Any) -> Any:
+            return self
+
+    class _FakePeft:
+        def __init__(self, base: Any, path: str) -> None:
+            self.base = base
+            self.path = path
+
+        def merge_and_unload(self) -> Any:
+            events.append(f"merge:{Path(self.path).name}")
+            return self.base
+
+    peft_stub = types.ModuleType("peft")
+
+    class _PeftLoader:
+        @staticmethod
+        def from_pretrained(model: Any, path: str) -> Any:
+            events.append(f"load:{Path(path).name}")
+            return _FakePeft(model, path)
+
+    peft_stub.PeftModel = _PeftLoader  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "peft", peft_stub)
+    monkeypatch.setattr(
+        mod,
+        "load_vlm_model_and_processor",
+        lambda *a, **kw: (_FakeBase(), type("Proc", (), {"tokenizer": None})()),
+    )
+
+    _, _, meta = mod._load_model_with_optional_adapter(
+        "Qwen/Qwen3.5-4B",
+        sft_adapter=str(sft_dir),
+        lora_adapter=str(rlvr_dir),
+        dtype="bfloat16",
+        attn_impl="sdpa",
+        min_pixels=200704,
+        max_pixels=501760,
+        trust_remote_code=False,
+        merge_adapter=True,
+    )
+    assert events == [
+        "load:sft_adapter",
+        "merge:sft_adapter",
+        "load:rlvr_adapter",
+        "merge:rlvr_adapter",
+    ]
+    assert meta["sft_adapter"] == str(sft_dir)
+    assert meta["sft_adapter_merged"] is True
+    assert meta["lora_adapter"] == str(rlvr_dir)
+    assert meta["adapter_merged"] is True
+
+
+
 

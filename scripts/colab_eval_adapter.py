@@ -137,6 +137,7 @@ def _build_messages(
 def _load_model_with_optional_adapter(
     base_model: str,
     *,
+    sft_adapter: str | None = None,
     lora_adapter: str | None,
     dtype: str,
     attn_impl: str,
@@ -164,6 +165,17 @@ def _load_model_with_optional_adapter(
         tokenizer.padding_side = "left"
         if tokenizer.pad_token_id is None and tokenizer.eos_token_id is not None:
             tokenizer.pad_token_id = tokenizer.eos_token_id
+
+    sft_adapter_merged = False
+    if sft_adapter:
+        sft_path = Path(sft_adapter)
+        if not sft_path.is_dir():
+            raise FileNotFoundError(f"SFT adapter directory not found: {sft_path}")
+        from peft import PeftModel  # type: ignore[import-not-found]
+
+        sft_peft = PeftModel.from_pretrained(model, str(sft_path))
+        model = sft_peft.merge_and_unload()
+        sft_adapter_merged = True
 
     adapter_merged = False
     if lora_adapter:
@@ -193,6 +205,9 @@ def _load_model_with_optional_adapter(
     model.eval()
     if hasattr(model, "config"):
         model.config.use_cache = True
+        text_cfg = getattr(model.config, "text_config", None)
+        if text_cfg is not None and hasattr(text_cfg, "use_cache"):
+            text_cfg.use_cache = True
 
     gen_cfg = getattr(model, "generation_config", None)
     if gen_cfg is not None:
@@ -202,6 +217,8 @@ def _load_model_with_optional_adapter(
 
     meta = {
         "base_model": base_model,
+        "sft_adapter": str(sft_adapter) if sft_adapter else None,
+        "sft_adapter_merged": sft_adapter_merged,
         "lora_adapter": str(lora_adapter) if lora_adapter else None,
         "adapter_merged": adapter_merged,
         "model_class": type(model).__name__,
@@ -381,6 +398,7 @@ def run_eval(args: argparse.Namespace) -> dict[str, Any]:
             t_load_0 = time.perf_counter()
             model, processor, load_meta = _load_model_with_optional_adapter(
                 args.base_model,
+                sft_adapter=args.sft_adapter,
                 lora_adapter=args.lora_adapter,
                 dtype=args.dtype,
                 attn_impl=args.attn_impl,
@@ -392,6 +410,7 @@ def run_eval(args: argparse.Namespace) -> dict[str, Any]:
             load_s = time.perf_counter() - t_load_0
             print(
                 f"[eval] Loaded in {load_s:.1f}s | class={load_meta['model_class']} "
+                f"| sft_merged={load_meta['sft_adapter_merged']} "
                 f"| adapter_merged={load_meta['adapter_merged']} "
                 f"| template_has_enable_thinking={load_meta['template_mentions_enable_thinking']}",
                 flush=True,
@@ -607,6 +626,7 @@ def run_eval(args: argparse.Namespace) -> dict[str, Any]:
             latency_summary: dict[str, Any] = {
                 "model_id": model_label,
                 "base_model": args.base_model,
+                "sft_adapter": args.sft_adapter,
                 "lora_adapter": args.lora_adapter,
                 "mode": args.mode,
                 "gpu_name": gpu_name,
@@ -682,6 +702,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         description="Evaluate a PixelCritic HF VLM (optionally with PEFT LoRA) on inputs-only bench archive."
     )
     parser.add_argument("--base-model", type=str, required=True, help="Hugging Face base model ID")
+    parser.add_argument(
+        "--sft-adapter",
+        type=str,
+        default=None,
+        help="Optional Stage-1 SFT LoRA adapter dir merged into base BEFORE loading --lora-adapter",
+    )
     parser.add_argument("--lora-adapter", type=str, default=None, help="Optional PEFT LoRA adapter dir")
     parser.add_argument("--model-label", type=str, default=None, help="Optional model_id label in JSONL")
     parser.add_argument("--inputs-tar", type=Path, required=True, help="Path to bench_inputs_only.tar.gz")
