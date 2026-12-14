@@ -1148,3 +1148,223 @@ def test_collate_sft_batch_single_pass_and_logits_to_keep_parity() -> None:
     assert torch.allclose(fast_logp, ref_logp, atol=1e-5, rtol=1e-5)
 
 
+def test_sft_chunked_resume_preserves_cursor_and_smooth_cosine_lr(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Chunked SFT (--max-steps + --lr-total-steps + --resume) must not skip epochs or reset cosine LR."""
+    import sys
+    import types
+
+    torch = pytest.importorskip("torch")
+    import pixelcritic.training.train_sft as train_sft_mod
+
+    # 8 rows across 2 shards, bs=1, grad_accum=2 -> 4 steps per epoch, 1 epoch = 4 total steps.
+    shard_dir = tmp_path / "shards"
+    _write_sft_shards(shard_dir, num_shards=2, rows_per_shard=4)
+    out_dir = tmp_path / "sft_out"
+
+    class _TinyCausalLM(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.config = type("Cfg", (), {"use_cache": False})()
+            self.embed = torch.nn.Embedding(64, 16)
+            self.q_proj = torch.nn.Linear(16, 16)
+            self.v_proj = torch.nn.Linear(16, 16)
+            self.lm_head = torch.nn.Linear(16, 64)
+
+        def save_pretrained(self, save_dir: str | Path) -> None:
+            Path(save_dir).mkdir(parents=True, exist_ok=True)
+            (Path(save_dir) / "adapter_config.json").write_text('{"r": 4}\n', encoding="utf-8")
+            torch.save(self.state_dict(), Path(save_dir) / "adapter_weights.pt")
+
+        def forward(
+            self,
+            input_ids: Any = None,
+            attention_mask: Any = None,
+            labels: Any = None,
+            **kwargs: Any,
+        ) -> Any:
+            h = self.embed(input_ids)
+            h = self.q_proj(h) + self.v_proj(h)
+            logits = self.lm_head(h)
+            loss = None
+            if labels is not None:
+                loss = torch.nn.functional.cross_entropy(
+                    logits[:, :-1, :].reshape(-1, logits.shape[-1]),
+                    labels[:, 1:].reshape(-1),
+                    ignore_index=IGNORE_INDEX,
+                )
+            return type("Out", (), {"logits": logits, "loss": loss})()
+
+    # Provide minimal peft stub when peft is absent on CPU-only test hosts.
+    if "peft" not in sys.modules:
+        try:
+            __import__("peft")
+        except ImportError:
+            peft_stub = types.ModuleType("peft")
+
+            class _StubLoraConfig:
+                def __init__(self, **kwargs: Any) -> None:
+                    self.kwargs = kwargs
+
+            class _StubPeftModel:
+                @staticmethod
+                def from_pretrained(base: Any, ckpt_dir: str, is_trainable: bool = True) -> Any:
+                    weights_path = Path(ckpt_dir) / "adapter_weights.pt"
+                    if weights_path.is_file():
+                        base.load_state_dict(torch.load(weights_path, map_location="cpu", weights_only=True))
+                    return base
+
+            peft_stub.LoraConfig = _StubLoraConfig  # type: ignore[attr-defined]
+            peft_stub.PeftModel = _StubPeftModel  # type: ignore[attr-defined]
+            peft_stub.get_peft_model = lambda base, cfg: base  # type: ignore[attr-defined]
+            monkeypatch.setitem(sys.modules, "peft", peft_stub)
+
+    class _TinyTokenizer:
+        pad_token_id = 0
+        padding_side = "right"
+
+        def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+            toks: list[int] = []
+            for w in text.split():
+                if w == "<HDR>":
+                    toks.extend([61, 62])
+                else:
+                    toks.append(2 + (abs(hash(w)) % 55))
+            return toks
+
+    class _TinyProcessor:
+        def __init__(self) -> None:
+            self.tokenizer = _TinyTokenizer()
+
+        def apply_chat_template(
+            self,
+            messages: list[dict[str, Any]],
+            *,
+            tokenize: bool = False,
+            add_generation_prompt: bool = False,
+            enable_thinking: bool = False,
+        ) -> str:
+            parts = ["sys", "usr", "<HDR>"]
+            if not add_generation_prompt:
+                parts.extend(["a1", "a2", "a3", "a4"])
+            return " ".join(parts)
+
+        def __call__(
+            self,
+            *,
+            text: list[str],
+            images: list[Any],
+            padding: bool = True,
+            return_tensors: str = "pt",
+        ) -> dict[str, Any]:
+            encoded = [self.tokenizer.encode(t) for t in text]
+            max_len = max(len(x) for x in encoded)
+            ids = [x + [0] * (max_len - len(x)) for x in encoded]
+            attn = [[1] * len(x) + [0] * (max_len - len(x)) for x in encoded]
+            return {
+                "input_ids": torch.tensor(ids, dtype=torch.long),
+                "attention_mask": torch.tensor(attn, dtype=torch.long),
+            }
+
+        def save_pretrained(self, save_dir: str | Path) -> None:
+            Path(save_dir).mkdir(parents=True, exist_ok=True)
+            (Path(save_dir) / "processor_stub.json").write_text("{}", encoding="utf-8")
+
+    monkeypatch.setattr(
+        train_sft_mod,
+        "load_vlm_model_and_processor",
+        lambda *a, **kw: (_TinyCausalLM(), _TinyProcessor()),
+    )
+
+    # Chunk 1: steps 0 -> 2 out of 4-step cosine schedule (--lr-total-steps 4 --max-steps 2)
+    args1 = build_sft_parser().parse_args(
+        [
+            "--model-id",
+            "tiny-local",
+            "--data-dir",
+            str(shard_dir),
+            "--output-dir",
+            str(out_dir),
+            "--epochs",
+            "1",
+            "--batch-size",
+            "1",
+            "--grad-accum",
+            "2",
+            "--lr",
+            "1e-3",
+            "--lr-total-steps",
+            "4",
+            "--max-steps",
+            "2",
+            "--save-steps",
+            "2",
+            "--log-steps",
+            "1",
+            "--seed",
+            "42",
+        ]
+    )
+    cfg1 = SFTConfig.from_yaml_and_args(None, args1)
+    cfg1.gradient_checkpointing = False
+    cfg1.warmup_ratio = 0.25  # 1 warmup step out of 4
+    sum1 = train_sft_mod.run_sft(cfg1)
+    assert sum1["steps"] == 2
+    assert sum1["samples_seen"] == 4
+
+    state1 = json.loads((out_dir / "checkpoint-2" / "trainer_state.json").read_text(encoding="utf-8"))
+    assert state1["step"] == 2
+    assert state1["epoch"] == 0
+    assert state1["samples_in_epoch"] == 4
+
+    # Chunk 2: resume from checkpoint-2 -> steps 2 -> 4 across remaining 4 samples
+    args2 = build_sft_parser().parse_args(
+        [
+            "--model-id",
+            "tiny-local",
+            "--data-dir",
+            str(shard_dir),
+            "--output-dir",
+            str(out_dir),
+            "--epochs",
+            "1",
+            "--batch-size",
+            "1",
+            "--grad-accum",
+            "2",
+            "--lr",
+            "1e-3",
+            "--lr-total-steps",
+            "4",
+            "--max-steps",
+            "4",
+            "--save-steps",
+            "2",
+            "--log-steps",
+            "1",
+            "--seed",
+            "42",
+            "--resume",
+        ]
+    )
+    cfg2 = SFTConfig.from_yaml_and_args(None, args2)
+    cfg2.gradient_checkpointing = False
+    cfg2.warmup_ratio = 0.25
+    sum2 = train_sft_mod.run_sft(cfg2)
+    assert sum2["steps"] == 4
+    assert sum2["samples_seen"] == 8
+
+    # Verify metrics.jsonl contains steps 1,2,3,4 with smooth monotonic cosine LR decay after warmup!
+    metrics = [
+        json.loads(line)
+        for line in (out_dir / "metrics.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert [m["step"] for m in metrics] == [1, 2, 3, 4]
+    expected_lrs = [compute_cosine_lr(s, 4, 1e-3, warmup_steps=1, min_lr_ratio=0.05) for s in range(4)]
+    for m, exp_lr in zip(metrics, expected_lrs):
+        assert m["lr"] == pytest.approx(exp_lr, rel=1e-5)
+
+
+

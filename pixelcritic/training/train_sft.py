@@ -69,6 +69,7 @@ class SFTConfig:
     freeze_vision_encoder: bool = True
     epochs: int = 2
     max_steps: int | None = None
+    lr_total_steps: int | None = None
     max_samples: int | None = None
     per_device_batch_size: int = 2
     grad_accum_steps: int = 16
@@ -86,6 +87,7 @@ class SFTConfig:
     sync_dir: str | None = None
     resume: bool = False
     resume_from: str | None = None
+    init_adapter: str | None = None
 
     @classmethod
     def from_yaml_and_args(
@@ -144,6 +146,15 @@ class SFTConfig:
                 if args.max_steps is not None
                 else (int(train["max_steps"]) if train.get("max_steps") is not None else None)
             ),
+            lr_total_steps=(
+                int(args.lr_total_steps)
+                if getattr(args, "lr_total_steps", None) is not None
+                else (
+                    int(train["lr_total_steps"])
+                    if train.get("lr_total_steps") is not None
+                    else None
+                )
+            ),
             max_samples=(
                 int(args.max_samples)
                 if args.max_samples is not None
@@ -171,6 +182,9 @@ class SFTConfig:
             sync_dir=str(args.sync_dir) if args.sync_dir else None,
             resume=bool(args.resume),
             resume_from=str(args.resume_from) if args.resume_from else None,
+            init_adapter=(
+                str(args.init_adapter) if getattr(args, "init_adapter", None) else None
+            ),
         )
 
 
@@ -428,6 +442,7 @@ def _save_sft_checkpoint(
         "seed": int(cfg.seed),
         "model_id": cfg.model_id,
         "learning_rate": float(cfg.learning_rate),
+        "lr_total_steps": cfg.lr_total_steps,
         "metrics_tail": metrics_history[-20:],
     }
     (tmp_dir / "trainer_state.json").write_text(
@@ -516,6 +531,12 @@ def run_sft(cfg: SFTConfig) -> dict[str, Any]:
     if resume_ckpt is not None:
         print(f"[sft] Resuming LoRA adapter from {resume_ckpt}", flush=True)
         model = PeftModel.from_pretrained(base_model, str(resume_ckpt), is_trainable=True)
+    elif cfg.init_adapter:
+        init_path = Path(cfg.init_adapter)
+        if not init_path.is_dir():
+            raise FileNotFoundError(f"--init-adapter directory not found: {init_path}")
+        print(f"[sft] Initializing trainable LoRA weights from {init_path} (fresh step=0)", flush=True)
+        model = PeftModel.from_pretrained(base_model, str(init_path), is_trainable=True)
     else:
         target_modules = resolve_lora_target_modules(
             base_model,
@@ -569,7 +590,10 @@ def run_sft(cfg: SFTConfig) -> dict[str, Any]:
     total_steps = steps_per_epoch * cfg.epochs
     if cfg.max_steps is not None:
         total_steps = min(total_steps, cfg.max_steps)
-    warmup_steps = int(round(total_steps * cfg.warmup_ratio))
+    lr_schedule_steps = (
+        max(1, int(cfg.lr_total_steps)) if cfg.lr_total_steps is not None else max(1, total_steps)
+    )
+    warmup_steps = int(round(lr_schedule_steps * cfg.warmup_ratio))
 
     optimizer = _build_optimizer(model, cfg, device)
 
@@ -624,6 +648,9 @@ def run_sft(cfg: SFTConfig) -> dict[str, Any]:
     micro_accum = 0
     step_loss_accum = 0.0
     reached_max = global_step >= total_steps
+    current_epoch = start_epoch
+    current_samples_in_epoch = resume_samples_in_epoch
+    last_saved_step: int | None = None
 
     for epoch in range(start_epoch, cfg.epochs):
         if reached_max:
@@ -634,6 +661,8 @@ def run_sft(cfg: SFTConfig) -> dict[str, Any]:
         resume_samples_in_epoch = 0
 
         idx_pos = start_offset
+        current_epoch = epoch
+        current_samples_in_epoch = idx_pos
         while idx_pos < len(indices):
             if reached_max:
                 break
@@ -641,6 +670,9 @@ def run_sft(cfg: SFTConfig) -> dict[str, Any]:
             batch_indices = indices[idx_pos : idx_pos + cfg.per_device_batch_size]
             idx_pos += len(batch_indices)
             samples_seen += len(batch_indices)
+            is_epoch_end = idx_pos >= len(indices)
+            current_epoch = epoch + 1 if is_epoch_end else epoch
+            current_samples_in_epoch = 0 if is_epoch_end else idx_pos
 
             rows = [dataset[i] for i in batch_indices]
             batch = collate_sft_batch(
@@ -676,7 +708,6 @@ def run_sft(cfg: SFTConfig) -> dict[str, Any]:
             step_loss_accum += float(loss.detach().item())
             micro_accum += 1
 
-            is_epoch_end = idx_pos >= len(indices)
             if micro_accum >= cfg.grad_accum_steps or (is_epoch_end and micro_accum > 0):
                 if micro_accum < cfg.grad_accum_steps:
                     rescale = float(cfg.grad_accum_steps) / float(micro_accum)
@@ -686,7 +717,7 @@ def run_sft(cfg: SFTConfig) -> dict[str, Any]:
 
                 lr_now = compute_cosine_lr(
                     global_step,
-                    total_steps,
+                    lr_schedule_steps,
                     cfg.learning_rate,
                     warmup_steps,
                     min_lr_ratio=cfg.min_lr_ratio,
@@ -727,9 +758,9 @@ def run_sft(cfg: SFTConfig) -> dict[str, Any]:
                     metrics_history.append(rec)
                     append_jsonl_atomic(metrics_path, rec)
                     print(
-                        f"[sft] step={global_step}/{total_steps} epoch={rec['epoch']:.2f} "
-                        f"loss={avg_loss:.4f} lr={lr_now:.2e} tok/s={tok_per_sec:.0f} "
-                        f"vram={vram_gb:.2f}GB elapsed={rec['elapsed_s']:.0f}s",
+                        f"[sft] step={global_step}/{total_steps} (sched={lr_schedule_steps}) "
+                        f"epoch={rec['epoch']:.2f} loss={avg_loss:.4f} lr={lr_now:.2e} "
+                        f"tok/s={tok_per_sec:.0f} vram={vram_gb:.2f}GB elapsed={rec['elapsed_s']:.0f}s",
                         flush=True,
                     )
                     t_window = now
@@ -741,8 +772,8 @@ def run_sft(cfg: SFTConfig) -> dict[str, Any]:
                     saved_path = _save_sft_checkpoint(
                         output_dir=output_dir,
                         step=global_step,
-                        epoch=epoch,
-                        samples_in_epoch=idx_pos,
+                        epoch=current_epoch,
+                        samples_in_epoch=current_samples_in_epoch,
                         samples_seen=samples_seen,
                         model=model,
                         processor=processor,
@@ -751,26 +782,31 @@ def run_sft(cfg: SFTConfig) -> dict[str, Any]:
                         metrics_history=metrics_history,
                         metrics_path=metrics_path,
                     )
+                    last_saved_step = global_step
                     print(f"[sft] Saved checkpoint -> {saved_path}", flush=True)
 
                 if global_step >= total_steps:
                     reached_max = True
                     break
 
-    # Save final checkpoint + canonical final_adapter directory.
-    final_ckpt = _save_sft_checkpoint(
-        output_dir=output_dir,
-        step=global_step,
-        epoch=cfg.epochs,
-        samples_in_epoch=0,
-        samples_seen=samples_seen,
-        model=model,
-        processor=processor,
-        optimizer=optimizer,
-        cfg=cfg,
-        metrics_history=metrics_history,
-        metrics_path=metrics_path,
-    )
+    # Save final checkpoint (preserving exact mid-epoch resume cursor) + canonical final_adapter.
+    existing_final = output_dir / f"checkpoint-{global_step}"
+    if last_saved_step == global_step and existing_final.is_dir():
+        final_ckpt = existing_final
+    else:
+        final_ckpt = _save_sft_checkpoint(
+            output_dir=output_dir,
+            step=global_step,
+            epoch=current_epoch,
+            samples_in_epoch=current_samples_in_epoch,
+            samples_seen=samples_seen,
+            model=model,
+            processor=processor,
+            optimizer=optimizer,
+            cfg=cfg,
+            metrics_history=metrics_history,
+            metrics_path=metrics_path,
+        )
     final_adapter_dir = output_dir / "final_adapter"
     if final_adapter_dir.exists():
         shutil.rmtree(final_adapter_dir)
@@ -784,6 +820,9 @@ def run_sft(cfg: SFTConfig) -> dict[str, Any]:
         "stage": "sft",
         "model_id": cfg.model_id,
         "steps": global_step,
+        "lr_total_steps": lr_schedule_steps,
+        "epoch": current_epoch,
+        "samples_in_epoch": current_samples_in_epoch,
         "samples_seen": samples_seen,
         "final_checkpoint": str(final_ckpt),
         "final_adapter": str(final_adapter_dir),
@@ -806,6 +845,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--max-samples", type=int, default=None, help="Cap dataset size (e.g. 2000)")
     parser.add_argument("--epochs", type=int, default=None, help="Number of training epochs")
     parser.add_argument("--max-steps", type=int, default=None, help="Hard cap on optimizer steps")
+    parser.add_argument(
+        "--lr-total-steps",
+        type=int,
+        default=None,
+        help="Total horizon for cosine LR schedule across chunked --max-steps resumes",
+    )
     parser.add_argument("--batch-size", type=int, default=None, help="Per-device micro-batch size")
     parser.add_argument("--grad-accum", type=int, default=None, help="Gradient accumulation steps")
     parser.add_argument("--lr", type=float, default=None, help="Peak learning rate")
@@ -830,6 +875,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=str,
         default=None,
         help="Explicit checkpoint directory to resume from",
+    )
+    parser.add_argument(
+        "--init-adapter",
+        type=str,
+        default=None,
+        help="Initialize trainable LoRA weights from an adapter dir with fresh step=0 & LR schedule",
     )
     return parser
 
