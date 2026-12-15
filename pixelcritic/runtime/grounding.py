@@ -1033,7 +1033,7 @@ def _build_selector_query(selector: str) -> _SelectorQuery:
     """Compile prioritized source-code regex matchers for a CSS selector."""
     branches = _split_selector_branches(selector)
     matchers: list[tuple[int, str, re.Pattern[str], frozenset[str] | None]] = []
-    seen_tokens: set[tuple[int, str]] = set()
+    seen_tokens: set[tuple[int, str, str]] = set()
 
     def _add(
         rank: int,
@@ -1042,7 +1042,7 @@ def _build_selector_query(selector: str) -> _SelectorQuery:
         exts: frozenset[str] | None = None,
         flags: int = 0,
     ) -> None:
-        key = (rank, token)
+        key = (rank, token, pattern)
         if key in seen_tokens:
             return
         seen_tokens.add(key)

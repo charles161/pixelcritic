@@ -1026,7 +1026,19 @@ def audit_target(
     all_hallucinations: list[dict[str, Any]] = [
         h for r in reports for h in r.rejected_hallucinations
     ]
-    combined_css_diff = "\n\n".join(r.css_diff for r in reports if r.css_diff)
+    non_empty_css_reports = [r for r in reports if r.css_diff]
+    if len(reports) > 1 and non_empty_css_reports:
+        scoped_blocks: list[str] = []
+        for r in non_empty_css_reports:
+            media = "(max-width: 767px)" if r.viewport == "mobile" else "(min-width: 768px)"
+            indented = "\n".join(
+                f"  {line}" if line.strip() else ""
+                for line in r.css_diff.splitlines()
+            )
+            scoped_blocks.append(f"@media {media} {{\n{indented}\n}}")
+        combined_css_diff = "\n\n".join(scoped_blocks)
+    else:
+        combined_css_diff = "\n\n".join(r.css_diff for r in non_empty_css_reports)
 
     verified_reports = [r.verification for r in reports if r.verification is not None]
     if verified_reports:
@@ -1065,14 +1077,6 @@ def audit_target(
                 if locs
             }
 
-    if save_baseline_path is not None:
-        save_baseline(
-            save_baseline_path,
-            raw_defects_for_baseline,
-            url=target_str,
-            viewport=",".join(resolved_viewports),
-        )
-
     baseline_diff_dict: dict[str, Any] | None = None
     if baseline_path is not None:
         loaded_base = load_baseline(baseline_path)
@@ -1093,6 +1097,14 @@ def audit_target(
             "existing_defects": list(b_diff.existing_defects),
             "fixed_defects": list(b_diff.fixed_defects),
         }
+
+    if save_baseline_path is not None:
+        save_baseline(
+            save_baseline_path,
+            raw_defects_for_baseline,
+            url=target_str,
+            viewport=",".join(resolved_viewports),
+        )
 
     total_ms = (time.perf_counter() - t_total) * 1000.0
     report_path_str = str(ann_path / "report.json") if ann_path is not None else None

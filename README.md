@@ -1,17 +1,20 @@
-# PixelCritic
+# PixelCritic (Public Beta)
 
-**PixelCritic** is an open-source (`Apache-2.0`), **sub-second local browser-verified visual QA engine for coding agents & CI**, paired with an optional local `4B` Vision-Language SLM (`PixelCritic-4B`, `Qwen3.5-4B` SFT + Playwright RLVR) for subjective taste and visual ambiguity critique.
+**Catch visual UI regressions before you merge.**  
+Local Playwright audits, browser-tested CSS suggestions, and baseline-aware CI for coding agents and frontend teams. **No GPU required.**
 
-- **Deterministic-first (`< 150 ms` warm CPU, `0 MB` weights):** Real Playwright Chromium geometry, alpha-composited WCAG contrast, floating-overlay occlusion, broken-asset detection, sibling-aware surgical CSS auto-repair (`0` `!important` hacks, byte-for-byte verified diffs), anti-hack + collateral CTA-shrink guards, PR baseline regression diffing (`--baseline`), and repository source-file mapping (`--repo`).
-- **Optional 4B VLM escalation (`--backend openai|ollama|hf`):** Local `llama.cpp` GGUF (`Q8_0` / `Q4_K_M`) filtered by strict live-DOM grounding (`grounding.py`) so hallucinated selectors, non-existent tags, and bogus CSS patches for 404 assets are rejected before verification.
+- **Deterministic-first (`~106 ms` p50 on CPU benchmarks, `0 MB` weights):** Real Playwright Chromium geometry, alpha-composited WCAG contrast, floating-overlay occlusion, missing-asset detection, sibling-aware surgical CSS repair suggestions (plain CSS by default, escalating to `!important` only when inline styles block cascade, with byte-for-byte verified diffs and media-scoped multi-viewport output), collateral CTA-shrink guards, baseline-aware PR regression diffing (`--baseline`), and candidate source-file locations (`--repo`).
+- **Optional 4B VLM escalation (`--backend openai|ollama|hf`):** Local `llama.cpp` GGUF (`PixelCritic-4B`, `Q8_0` / `Q4_K_M`) filtered by live-DOM grounding (`grounding.py`) so hallucinated selectors, non-existent tags, and bogus CSS patches for 404 assets are rejected before verification.
 
-## Live Sub-Second Before / After Results (CPU, Plain CSS, `0` `!important`)
+## Live Before / After Examples (CPU, Reviewed Plain CSS Suggestions)
 
-| Unseen App (OOD Stress Test) | Defects Resolved | Remaining CSS | Non-CSS Asset Flags | Wall Time (End-to-End) |
+> **Beta Scope Note:** PixelCritic's browser-tested CSS suggestions are designed for **developer review**, not blind autonomous merges. Deterministic clearance can still leave layout aesthetics or nested horizontal scroll containers that benefit from a human-authored responsive grid (for example, the scrollable spec strip on Veloce Espresso below).
+
+| Unseen App (OOD Demo) | Defects Resolved | Remaining CSS | Non-CSS Asset Flags | Wall Time (End-to-End) |
 | :--- | :---: | :---: | :---: | :---: |
 | **Meridian Treasury** (Fintech Desktop — floating overlay + low contrast + clipped title) | **`6 / 6`** (`100%`) | `0` | `0` | **`658 ms`** |
 | **Veloce Espresso** (Mobile Checkout — 4 tiny chips + horizontal overflow + contrast) | **`7 / 7`** (`100%`) | `0` | `0` | **`406 ms`** |
-| **HyperNova AI** (AI-Slop SaaS + wrapped nav + 404 image) | **`16 / 16`** (`100%` CSS) | `0` | `1` (honest 404 flag) | **`607 ms`** |
+| **HyperNova AI** (AI-Slop SaaS + wrapped nav + 404 image; preserves all 6 badge labels) | **`16 / 16`** (`100%` CSS) | `0` | `1` (honest 404 flag) | **`607 ms`** |
 
 ![Meridian Treasury Before and After](docs/assets/example_fintech_desktop.png)
 
@@ -21,16 +24,18 @@
 
 ## Honest 500-Case Attribution: Deterministic Engine vs. Local 4B VLM (`PixelCritic-Bench v1.0`)
 
-Following an external technical critique, we benchmarked the **blind deterministic engine alone (`0 MB` weights, CPU)** against our trained `PixelCritic-4B` models on all `500` frozen cases (`bench/v1/manifest.json`, family-disjoint templates; note that `PixelCritic-Bench v1.0` shares oracle/mutator conventions and should be read as a regression benchmark alongside real-web OOD stress tests):
+Following an external technical audit, we benchmarked the **blind deterministic engine alone (`0 MB` weights, CPU)** against our trained `PixelCritic-4B` models on all `500` frozen cases (`bench/v1/manifest.json`, family-disjoint templates). Note two important caveats:
+1. `PixelCritic-Bench v1.0` shares oracle/mutator conventions, so the deterministic engine's `1.000 F1` reflects oracle-vs-oracle reference alignment rather than independent human ground truth.
+2. The `P2_ext` slice (`n = 22` cases) comes from `5` held-out external page families (`split_lock.json`), not 22 independent production sites; treat `PixelCritic-Bench v1.0` as an in-taxonomy regression suite alongside independent real-web testing.
 
-| Engine / Model | Runtime / Size | Valid JSON | Defect F1 (Macro / Micro) | Clean Spec (`Hard Neg`) | Playwright Fix Pass@1 (`Full-Page`) | Real External Sites (`P2_ext`, `n=22`) | Anti-Hack | Taste Pairwise (`P3-only rho`) | Latency (`All p50` / `p95`) |
+| Engine / Model | Runtime / Size | Valid JSON | Defect F1 (Macro / Micro) | Clean Spec (`Hard Neg`) | Playwright Fix Pass@1 (`Full-Page`) | Held-Out External Slice (`P2_ext`, `n=22`) | Anti-Hack | Taste Pairwise (`P3-only rho`) | Latency (`All p50` / `p95`) |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **Deterministic Engine (Default)** | **CPU Playwright (`0 MB`)** | **`100.0%`** | **`1.000 / 1.000`** | **`100.0%`** (`100%`) | **`88.5%`** (**`81.1%`**) | **`100.0%` (`100.0%`)** | `1.87%` | `100.0%` (`0.000`) | **`106 ms / 155 ms`** |
+| **Deterministic Engine (Legacy Ablation)** | **CPU Playwright (`0 MB`)** | **`100.0%`** | `1.000* / 1.000*` | **`100.0%`** (`100%`) | **`88.5%`** (**`81.1%`**) | **`100.0%` (`100.0%`)** | `1.87%` | `100.0%` (`0.000`) | **`106 ms / 155 ms`** |
 | **PixelCritic-4B v1.0 `Q8_0`** | A100 `llama.cpp` (`4.29 GiB`) | `96.6%` | `0.827 / 0.832` | `96.0%` (`100%`) | `83.7%` (`71.5%`) | `22.7%` (`4.5%`) | **`0.00%`** | **`100.0%`** (**`0.230`**) | `1,455 ms / 2,954 ms` |
 | **PixelCritic-4B v1.0 `Q4_K_M`** | A100 `llama.cpp` (`2.62 GiB`) | `94.8%` | `0.798 / 0.807` | `96.0%` (`100%`) | `83.2%` (`69.1%`) | `22.7%` (`4.5%`) | `0.53%` | `96.0%` (`0.194`) | `1,319 ms / 2,621 ms` |
 | `Qwen/Qwen3.5-4B` (Zero-Shot) | 4B FP16 | `91.4%` | `0.000 / 0.000` | `100.0%` (`100%`) | `0.0%` (`0.0%`) | `0.0%` (`0.0%`) | `0.00%` | `8.0%` (`—`) | `6,516 ms / 26,830 ms` |
 
-**Takeaway:** The deterministic browser engine handles structural/accessibility bugs faster (`13.7x` faster than an A100 GPU, `~500x` faster than CPU VLM) and generalizes dramatically better to unseen real websites (`100%` vs `22.7%`), while the 4B VLM adds complementary root-cause fixes on `P1` (`375/375` union Fix@1) and non-constant clean-page aesthetic scoring (`P3-only rho = 0.230` vs `0.000`). Full progression & methodology live in [bench/v1/leaderboard.md](bench/v1/leaderboard.md).
+*\*Oracle-vs-oracle reference alignment on benchmark labels.* **Takeaway:** Deterministic browser auditing handles structural/accessibility regressions much faster (`13.7x` faster than an A100 GPU, `~500x` faster than CPU VLM) and transfers much more reliably to unseen layouts, while the 4B VLM provides `0.00%` anti-hack on `P1` and complementary retrospective union coverage (`375/375` upper bound) plus non-constant `P3` score variation (`rho = 0.230` vs `0.000`). Full progression & methodology live in [bench/v1/leaderboard.md](bench/v1/leaderboard.md).
 
 ## Why PixelCritic Works
 
@@ -42,7 +47,7 @@ Following an external technical critique, we benchmarked the **blind determinist
    - Stamps deterministic `data-pc-id` handles, collapses identical sibling groups (`button.size-chip (x4)`), packs categories round-robin within `<= 2 KB`, and hard-rejects fabricated VLM selectors, non-existent tag claims (`h1` when `h1:0`), and CSS patches on missing 404 images.
 3. **Coding-Agent & CI Workflow (`pixelcritic/runtime/baseline.py`, `pixelcritic/cli.py`, `pixelcritic/mcp_server.py`):**
    - **PR Baseline Diff (`--save-baseline` / `--baseline`):** Fails CI (`exit 2`) **only on NEW regressions introduced by a PR** (ignoring pre-existing tech debt on legacy pages and non-blocking subjective taste rules unless `--include-taste`).
-   - **Source-File Mapping (`--repo`):** Maps defect and patch selectors directly to exact `file:line` snippets across `.css`, `.scss`, `.html`, `.tsx`, `.jsx`, `.vue`, and `.svelte`.
+   - **Candidate Source-File Locations (`--repo`):** Performs ranked token search to surface candidate `file:line` snippets across `.css`, `.scss`, `.html`, `.tsx`, `.jsx`, `.vue`, and `.svelte`.
 
 ## Quickstart
 

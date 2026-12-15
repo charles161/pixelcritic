@@ -243,6 +243,9 @@ def _cmd_audit(args: argparse.Namespace) -> int:
     else:
         sys.stdout.write(_format_human_audit_report(result))
 
+    if result.verdict == "error":
+        return 2
+
     if result.baseline_diff is not None:
         return 2 if int(result.baseline_diff.get("new_count", 0)) > 0 else 0
 

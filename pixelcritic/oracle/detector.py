@@ -1693,12 +1693,20 @@ _DETECT_DEFECTS_JS: str = (
     const clsStr = cleanClasses(rec.el).join(" ");
     const isActionBtn = /pc-btn-primary|pc-btn-secondary|pc-pill-btn/.test(clsStr) || rec.el.hasAttribute("data-primary-cta");
     if (!isActionBtn && !rec.el.closest("nav, header, table, form")) {
+      const ownBgPill = parseColor(rec.st.backgroundColor);
+      const hasPillBox =
+        br >= 10 ||
+        ownBgPill.a >= 0.08 ||
+        (rec.st.backgroundImage && rec.st.backgroundImage !== "none") ||
+        (parseFloat(rec.st.borderTopWidth) || 0) >= 0.5 ||
+        (rec.st.boxShadow && rec.st.boxShadow !== "none");
       const looksPill =
         rec.fullTxt.length >= 1 &&
         rec.fullTxt.length <= 36 &&
         rec.rect.height <= 42 &&
         rec.rect.width <= 260 &&
         rec.el.children.length <= 2 &&
+        hasPillBox &&
         (br >= 10 || /(?:^|\s|[-_])(badge|pill|chip|tag|confetti|slop-badge)/i.test(clsStr));
       if (looksPill && !["h1", "h2", "h3", "p", "li", "td", "th"].includes(rec.tag)) {
         pillBadges.push(rec);

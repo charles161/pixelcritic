@@ -1190,34 +1190,44 @@ def plan_css_patches(
 
         for d in confetti_slop:
             info = details.get(d.selector) or {}
-            text_len = int(info.get("text_len", 0))
-            is_deco = bool(info.get("is_decorative", False))
-            drop_ratio = (text_len / float(fold_text_chars)) if fold_text_chars > 0 else 0.0
-
-            if is_deco and drop_ratio <= 0.15:
-                raw_patches.append((d.selector, {"display": "none"}))
-            elif is_deco and int(info.get("vis_child_count", 0)) >= 4:
-                # Trim only excess badges beyond 3 so fold_text_chars drop stays well below 20%
-                child_counts: dict[str, int] = dict(info.get("child_class_counts") or {})
-                best_child_cls = None
-                if child_counts:
-                    best_child_cls = max(child_counts.items(), key=lambda kv: kv[1])[0]
-                if best_child_cls and _is_valid_patch_selector(f"{best_child_cls}:nth-of-type(n+4)"):
-                    raw_patches.append((f"{best_child_cls}:nth-of-type(n+4)", {"display": "none"}))
-                else:
-                    trim_sel = f"{d.selector} > *:nth-child(n+4)"
-                    if _is_valid_patch_selector(trim_sel):
-                        raw_patches.append((trim_sel, {"display": "none"}))
-            else:
-                paired = _paired_clean_surface(root_luma, subtle=True)
+            paired = _paired_clean_surface(root_luma, subtle=True)
+            # Never auto-hide user text/badges with display:none; instead calm badge confetti
+            # into restrained, high-contrast inline tags while preserving 100% of user content.
+            child_counts: dict[str, int] = dict(info.get("child_class_counts") or {})
+            best_child_cls = (
+                max(child_counts.items(), key=lambda kv: kv[1])[0]
+                if child_counts
+                else None
+            )
+            raw_patches.append(
+                (
+                    d.selector,
+                    {
+                        "display": "flex",
+                        "flex-wrap": "wrap",
+                        "gap": "8px",
+                        "background-image": "none",
+                        "box-shadow": "none",
+                        "background-color": "transparent",
+                    },
+                )
+            )
+            child_sel = (
+                f"{d.selector} {best_child_cls}"
+                if best_child_cls and _is_valid_patch_selector(f"{d.selector} {best_child_cls}")
+                else f"{d.selector} > *"
+            )
+            if _is_valid_patch_selector(child_sel):
                 raw_patches.append(
                     (
-                        d.selector,
+                        child_sel,
                         {
-                            "border-radius": "4px",
+                            "border-radius": "0px",
                             "background-image": "none",
                             "box-shadow": "none",
-                            "background-color": paired["background-color"],
+                            "background-color": "transparent",
+                            "border": "none",
+                            "padding": "2px 4px",
                             "color": paired["color"],
                         },
                     )

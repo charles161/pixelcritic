@@ -1047,3 +1047,90 @@ def test_mcp_diff_baseline_tool_registered_and_functional(
     assert res_diff["baseline_diff"]["new_count"] == 0
     assert res_diff["baseline_diff"]["exit_code"] == 0
 
+
+def test_astra_v2_safety_fixes_no_display_none_media_scoping_and_live_mcp_stdio(
+    browser_pool: BrowserPool,
+    tmp_path: Path,
+) -> None:
+    """Verify Astra v2.0 catches: zero display:none on badges, @media scoping, baseline diff-before-save, and live stdio MCP."""
+    import subprocess
+    import sys
+
+    from pixelcritic.runtime.loop import audit_target
+
+    html = """<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  body { margin: 0; font-family: system-ui, sans-serif; background: #fff; color: #111827; padding: 16px; }
+  .pills { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 16px; }
+  .pill { border-radius: 999px; padding: 6px 12px; background: linear-gradient(90deg,#f0f,#0ff); color: #ff0; box-shadow: 0 0 12px #f0f; }
+  .faint { color: #e5e7eb; }
+</style></head><body><main>
+  <h1>Product Page</h1>
+  <div class="pills">
+    <span class="pill">SOC2</span><span class="pill">HIPAA</span><span class="pill">ISO27001</span>
+    <span class="pill">GDPR</span><span class="pill">FedRAMP</span><span class="pill">PCI-DSS</span>
+  </div>
+  <p class="faint">Important security compliance notice</p>
+</main></body></html>"""
+    page_path = tmp_path / "badges.html"
+    page_path.write_text(html, encoding="utf-8")
+
+    # 1. Both viewports -> @media scoping + ZERO display:none content deletion
+    res = audit_target(
+        page_path,
+        viewports=("desktop", "mobile"),
+        mode="FAST",
+        backend=None,
+        use_oracle_fallback=True,
+        verify_fix=True,
+        pool=browser_pool,
+    )
+    assert "display: none" not in res.css_diff.lower()
+    assert "@media (min-width: 768px)" in res.css_diff
+    assert "@media (max-width: 767px)" in res.css_diff
+
+    # 2. Passing BOTH baseline_path and save_baseline_path diffs against OLD baseline before overwriting
+    b_path = tmp_path / "rolling_base.json"
+    clean_html = "<!DOCTYPE html><html><body style='background:#fff;color:#111'><h1>Clean</h1></body></html>"
+    clean_path = tmp_path / "clean.html"
+    clean_path.write_text(clean_html, encoding="utf-8")
+    audit_target(
+        clean_path, viewports=("desktop",), backend=None, use_oracle_fallback=True,
+        verify_fix=False, pool=browser_pool, save_baseline_path=b_path,
+    )
+    res_roll = audit_target(
+        page_path, viewports=("desktop",), backend=None, use_oracle_fallback=True,
+        verify_fix=False, pool=browser_pool, baseline_path=b_path, save_baseline_path=b_path,
+    )
+    assert res_roll.baseline_diff is not None
+    assert res_roll.baseline_diff["new_count"] >= 1
+
+    # 3. Live zero-dependency MCP stdio JSON-RPC 2.0 handshake & tools/list
+    reqs = (
+        json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05"}})
+        + "\n"
+        + json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
+        + "\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-m", "pixelcritic.mcp_server"],
+        input=reqs,
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=True,
+    )
+    lines = [json.loads(ln) for ln in proc.stdout.splitlines() if ln.strip()]
+    assert len(lines) == 2
+    assert lines[0]["result"]["serverInfo"]["name"] == "pixelcritic"
+    tool_names = {t["name"] for t in lines[1]["result"]["tools"]}
+    assert {
+        "pixelcritic_audit_url",
+        "pixelcritic_audit_html",
+        "pixelcritic_diff_baseline",
+        "pixelcritic_verify_css_patch",
+        "pixelcritic_prune_dom",
+    }.issubset(tool_names)
+
+

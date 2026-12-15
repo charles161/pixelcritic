@@ -41,7 +41,7 @@ Trained from `Qwen/Qwen3.5-4B` using a 3-stream live-Playwright-verified dataset
 
 ## Honest Attribution Note
 
-In our 500-case attribution ablation (`scripts/eval_deterministic_ablation.py`), PixelCritic's **deterministic Playwright engine alone (`0 MB` weights, `106 ms` CPU)** outperforms the standalone 4B VLM on structural/accessibility bugs (`88.5%` vs `83.7%` Fix Pass@1; `100%` vs `22.7%` on 22 real external sites). Use PixelCritic's deterministic default for fast CI/PR checks, and attach these GGUF weights via `--backend openai` or `--backend ollama` when you want local visual ambiguity and aesthetic taste scoring (`P3-only rho = 0.230` vs deterministic `0.000`, `375/375` union Fix@1) behind live-DOM grounding (`pixelcritic/runtime/grounding.py`).
+In our 500-case attribution ablation (`scripts/eval_deterministic_ablation.py`), PixelCritic's **deterministic Playwright engine alone (`0 MB` weights, `106 ms` CPU)** outperforms the standalone 4B VLM on structural/accessibility bugs (`88.5%` vs `83.7%` Fix Pass@1; `100%` vs `22.7%` across the 22 held-out external benchmark cases spanning 5 page families). Use PixelCritic's deterministic default for fast CI/PR checks, and attach these GGUF weights via `--backend openai` or `--backend ollama` when you want local visual ambiguity and aesthetic taste scoring (`P3-only rho = 0.230` vs deterministic `0.000`) behind live-DOM grounding (`pixelcritic/runtime/grounding.py`).
 
 ## Quickstart (`llama.cpp` + PixelCritic CLI)
 

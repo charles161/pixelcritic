@@ -5,7 +5,10 @@
 
 from __future__ import annotations
 
+import inspect
+import json
 import os
+import sys
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -35,11 +38,40 @@ except ImportError:
 HAS_MCP: bool = _FastMCPClass is not None
 
 
+def _tool_input_schema(fn: Callable[..., Any]) -> dict[str, Any]:
+    sig = inspect.signature(fn)
+    props: dict[str, Any] = {}
+    required: list[str] = []
+    for name, param in sig.parameters.items():
+        ann = str(param.annotation).lower()
+        if "bool" in ann:
+            ptype = "boolean"
+        elif "int" in ann:
+            ptype = "integer"
+        elif "sequence" in ann or "list" in ann:
+            ptype = "array"
+        elif "dict" in ann:
+            ptype = "object"
+        else:
+            ptype = "string"
+        entry: dict[str, Any] = {"type": ptype}
+        if param.default is not inspect.Parameter.empty and param.default is not None:
+            entry["default"] = (
+                list(param.default) if isinstance(param.default, tuple) else param.default
+            )
+        else:
+            if param.default is inspect.Parameter.empty:
+                required.append(name)
+        props[name] = entry
+    return {"type": "object", "properties": props, "required": required}
+
+
 @dataclass
 class FallbackMCPServer:
-    """Zero-crash local tool registry returned when optional mcp/fastmcp extras are absent."""
+    """Zero-dependency JSON-RPC 2.0 stdio MCP server used when optional mcp/fastmcp extras are absent."""
 
     name: str = "pixelcritic"
+    version: str = "2.0.1"
     is_fallback: bool = True
     tools: dict[str, Callable[..., Any]] = field(default_factory=dict)
 
@@ -62,11 +94,82 @@ class FallbackMCPServer:
             raise KeyError(f"Unknown PixelCritic MCP tool: {name!r}")
         return self.tools[name](**kwargs)
 
+    def handle_jsonrpc(self, req: dict[str, Any]) -> tuple[bool, Any, dict[str, Any] | None]:
+        """Handle a single MCP JSON-RPC 2.0 message."""
+        method = req.get("method")
+        rid = req.get("id")
+        params = req.get("params") or {}
+
+        if method == "initialize":
+            return (
+                True,
+                {
+                    "protocolVersion": str(params.get("protocolVersion") or "2024-11-05"),
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": self.name, "version": self.version},
+                },
+                None,
+            )
+        if method in ("notifications/initialized", "notifications/cancelled"):
+            return (False, None, None)
+        if method == "ping":
+            return (True, {}, None)
+        if method == "tools/list":
+            tool_specs = [
+                {
+                    "name": tname,
+                    "description": (fn.__doc__ or "").strip(),
+                    "inputSchema": _tool_input_schema(fn),
+                }
+                for tname, fn in self.tools.items()
+            ]
+            return (True, {"tools": tool_specs}, None)
+        if method == "tools/call":
+            tname = params.get("name")
+            targs = params.get("arguments") or {}
+            if tname not in self.tools:
+                return (True, None, {"code": -32601, "message": f"Unknown tool: {tname}"})
+            try:
+                data = self.tools[tname](**targs)
+                return (
+                    True,
+                    {"content": [{"type": "text", "text": json.dumps(data, indent=2, ensure_ascii=False)}]},
+                    None,
+                )
+            except Exception as exc:  # noqa: BLE001
+                return (True, None, {"code": -32602, "message": str(exc)})
+        if rid is not None:
+            return (True, None, {"code": -32601, "message": f"Unknown method: {method}"})
+        return (False, None, None)
+
     def run(self, *_args: Any, **_kwargs: Any) -> None:
-        raise RuntimeError(
-            "MCP stdio transport requires the optional 'mcp' or 'fastmcp' package. "
-            "Install with: pip install 'pixelcritic[mcp]'"
-        )
+        """Serve MCP tools over newline-delimited JSON-RPC 2.0 stdio."""
+        for raw_line in sys.stdin:
+            line = raw_line.strip()
+            if not line:
+                continue
+            rid: Any = None
+            try:
+                req = json.loads(line)
+                rid = req.get("id")
+                should_reply, result, error = self.handle_jsonrpc(req)
+                if should_reply:
+                    payload: dict[str, Any] = {"jsonrpc": "2.0", "id": rid}
+                    if error is not None:
+                        payload["error"] = error
+                    else:
+                        payload["result"] = result
+                    sys.stdout.write(json.dumps(payload, ensure_ascii=False) + "\n")
+                    sys.stdout.flush()
+            except Exception as exc:  # noqa: BLE001
+                if rid is not None:
+                    err_payload = {
+                        "jsonrpc": "2.0",
+                        "id": rid,
+                        "error": {"code": -32603, "message": f"Internal error: {exc}"},
+                    }
+                    sys.stdout.write(json.dumps(err_payload, ensure_ascii=False) + "\n")
+                    sys.stdout.flush()
 
 
 def _normalize_ollama_base_url(raw_url: str) -> str:
