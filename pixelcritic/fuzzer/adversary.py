@@ -1,7 +1,7 @@
 # Copyright 2026 PixelCritic Contributors
 # Licensed under the Apache License, Version 2.0
 
-"""5-Vector stack-agnostic deterministic adversarial engine for PixelCritic UI fuzzing."""
+"""Deterministic adversarial stress vectors for PixelCritic UI fuzzing."""
 
 from __future__ import annotations
 
@@ -110,12 +110,17 @@ _PRIORITY_PAYLOAD_IDS: tuple[str, ...] = (
 
 def _corpus_key_for_entry(ep: EntryPoint) -> str | None:
     tag = ep.tag.lower()
+    role = ep.role.lower()
     if tag == "select":
         return "select"
     if tag == "textarea":
         return "text"
     if tag == "input":
         itype = (ep.input_type or "text").lower()
+        if itype == "checkbox":
+            return "checkbox"
+        if itype == "radio":
+            return "radio"
         if itype in _NON_FILLABLE_INPUT_TYPES:
             return None
         if itype in ("number", "range"):
@@ -123,7 +128,9 @@ def _corpus_key_for_entry(ep: EntryPoint) -> str | None:
         if itype in TYPED_INPUT_CORPUS:
             return itype
         return "text"
-    if ep.role.lower() in ("textbox", "searchbox"):
+    if role in ("checkbox", "radio"):
+        return role
+    if role in ("textbox", "searchbox"):
         return "text"
     return None
 
@@ -160,39 +167,47 @@ def generate_input_steps(
     *,
     seed: int = 42,
     max_inputs_per_field: int = 4,
+    select_options_by_selector: dict[str, Sequence[str]] | None = None,
+    allow_mutations: bool = False,
 ) -> list[ActionStep]:
-    """Generate deterministic typed input, boundary, select, and form-submit stress steps.
+    """Generate deterministic typed input, boundary, select, checkbox/radio, and submit steps.
 
-    Skips all destructive controls and destructive forms. Produces identical step
-    sequences for the same ``entry_points``, ``seed``, and ``max_inputs_per_field``.
+    Skips all destructive controls and destructive forms unless ``allow_mutations=True``.
+    Produces identical step sequences for the same ``entry_points``, ``seed``, and
+    ``max_inputs_per_field``. When ``select_options_by_selector`` supplies concrete
+    ``<option>`` values, ``ActionStep.value`` records those exact option values directly.
     """
     if max_inputs_per_field <= 0:
         return []
 
     ordered = sorted(entry_points, key=lambda ep: (ep.dom_order, ep.role, ep.selector))
 
-    destructive_forms: set[str] = {
-        ep.selector for ep in ordered if ep.tag.lower() == "form" and ep.is_destructive
-    }
+    destructive_forms: set[str] = (
+        set()
+        if allow_mutations
+        else {ep.selector for ep in ordered if ep.tag.lower() == "form" and ep.is_destructive}
+    )
     submit_btn_by_form: dict[str, EntryPoint] = {}
     for ep in ordered:
-        if ep.is_destructive or not ep.form_selector or ep.form_selector in destructive_forms:
+        form_sel = ep.form_selector.strip()
+        if (not allow_mutations and ep.is_destructive) or not form_sel or form_sel in destructive_forms:
             continue
         tag = ep.tag.lower()
         itype = ep.input_type.lower()
         is_submit_btn = (tag == "button" and itype in ("", "submit")) or (
             tag == "input" and itype in ("submit", "image")
         )
-        if is_submit_btn and ep.form_selector not in submit_btn_by_form:
-            submit_btn_by_form[ep.form_selector] = ep
+        if is_submit_btn and form_sel not in submit_btn_by_form:
+            submit_btn_by_form[form_sel] = ep
 
     steps: list[ActionStep] = []
     forms_exercised: list[str] = []
 
     for ep in ordered:
-        if ep.is_destructive:
+        if not allow_mutations and ep.is_destructive:
             continue
-        if ep.form_selector and ep.form_selector in destructive_forms:
+        form_sel = ep.form_selector.strip()
+        if form_sel and form_sel in destructive_forms:
             continue
 
         corpus_key = _corpus_key_for_entry(ep)
@@ -200,23 +215,63 @@ def generate_input_steps(
             continue
 
         if corpus_key == "select":
-            select_plans = (
-                ("select_first", "first"),
-                ("select_last", "last"),
-            )[:max_inputs_per_field]
-            for payload_id, strategy in select_plans:
-                steps.append(
-                    ActionStep(
-                        kind="select",
-                        selector=ep.selector,
-                        value=strategy,
-                        payload_id=payload_id,
-                        vector="inputs",
-                        meta={"select_strategy": strategy, "field_tag": "select"},
+            raw_opts = (
+                [str(v) for v in select_options_by_selector.get(ep.selector, ())]
+                if select_options_by_selector is not None
+                else []
+            )
+            if raw_opts:
+                concrete_plans: list[tuple[str, str]] = [("select_first", raw_opts[0])]
+                if len(raw_opts) > 1 and raw_opts[-1] != raw_opts[0]:
+                    concrete_plans.append(("select_last", raw_opts[-1]))
+                for payload_id, opt_val in concrete_plans[:max_inputs_per_field]:
+                    steps.append(
+                        ActionStep(
+                            kind="select",
+                            selector=ep.selector,
+                            value=opt_val,
+                            payload_id=payload_id,
+                            vector="inputs",
+                            meta={"field_tag": "select", "concrete_value": True},
+                        )
                     )
+            else:
+                select_plans = (
+                    ("select_first", "first"),
+                    ("select_last", "last"),
+                )[:max_inputs_per_field]
+                for payload_id, strategy in select_plans:
+                    steps.append(
+                        ActionStep(
+                            kind="select",
+                            selector=ep.selector,
+                            value=strategy,
+                            payload_id=payload_id,
+                            vector="inputs",
+                            meta={"select_strategy": strategy, "field_tag": "select"},
+                        )
+                    )
+            if form_sel and form_sel not in forms_exercised:
+                forms_exercised.append(form_sel)
+            continue
+
+        if corpus_key in ("checkbox", "radio"):
+            steps.append(
+                ActionStep(
+                    kind="click",
+                    selector=ep.selector,
+                    value="toggle" if corpus_key == "checkbox" else "select_radio",
+                    payload_id="toggle_checkbox" if corpus_key == "checkbox" else "select_radio",
+                    vector="inputs",
+                    meta={
+                        "field_tag": ep.tag.lower(),
+                        "input_type": corpus_key,
+                        "form_selector": form_sel,
+                    },
                 )
-            if ep.form_selector and ep.form_selector not in forms_exercised:
-                forms_exercised.append(ep.form_selector)
+            )
+            if form_sel and form_sel not in forms_exercised:
+                forms_exercised.append(form_sel)
             continue
 
         payloads = _select_corpus_items(
@@ -236,15 +291,15 @@ def generate_input_steps(
                     meta={
                         "corpus": corpus_key,
                         "input_type": ep.input_type or ep.tag.lower(),
-                        "form_selector": ep.form_selector,
+                        "form_selector": form_sel,
                     },
                 )
             )
-            if ep.form_selector:
+            if form_sel:
                 steps.append(
                     ActionStep(
                         kind="submit",
-                        selector=ep.form_selector,
+                        selector=form_sel,
                         value="",
                         payload_id=f"{payload_id}_submit",
                         vector="inputs",
@@ -269,8 +324,8 @@ def generate_input_steps(
                     )
                 )
 
-        if ep.form_selector and ep.form_selector not in forms_exercised:
-            forms_exercised.append(ep.form_selector)
+        if form_sel and form_sel not in forms_exercised:
+            forms_exercised.append(form_sel)
 
     # Synthesize deterministic double-submit race probes on safe exercised forms
     for form_sel in forms_exercised:
@@ -297,8 +352,8 @@ def generate_input_steps(
 DIRTY_DATA_MODES: tuple[str, ...] = ("long_copy", "extreme_numbers", "rtl_flip")
 LONG_COPY_SUFFIX: str = " [Erweiterte Konfigurationsbeschreibung]"
 
-_APPLY_DIRTY_DATA_JS = r"""
-({ mode, suffix }) => {
+DIRTY_DATA_JS_SNIPPET: str = r"""
+({ mode, suffix = " [Erweiterte Konfigurationsbeschreibung]" }) => {
   if (!window.__pc_dirty_backup) {
     window.__pc_dirty_backup = {
       textNodes: new Map(),
@@ -351,6 +406,10 @@ _APPLY_DIRTY_DATA_JS = r"""
 
   const isLongCopyTarget = (el) => {
     const tag = el.tagName;
+    if (tag === 'A' && el.closest && el.closest('header, nav')) {
+      const cs = window.getComputedStyle(el);
+      if (cs.whiteSpace === 'nowrap') return false;
+    }
     if (/^H[1-6]$/.test(tag)) return true;
     if (tag === 'BUTTON' || tag === 'A' || tag === 'TH' || tag === 'TD') return true;
     const role = (el.getAttribute('role') || '').toLowerCase();
@@ -439,7 +498,7 @@ _APPLY_DIRTY_DATA_JS = r"""
 }
 """
 
-_REVERT_DIRTY_DATA_JS = r"""
+REVERT_DIRTY_DATA_JS_SNIPPET: str = r"""
 () => {
   const backup = window.__pc_dirty_backup;
   if (!backup) {
@@ -487,7 +546,7 @@ def apply_dirty_data_stress(page: Page, mode: str) -> dict[str, Any]:
         valid = ", ".join(DIRTY_DATA_MODES)
         raise ValueError(f"Unknown dirty-data mode {mode!r}; expected one of: {valid}")
     result: dict[str, Any] = page.evaluate(
-        _APPLY_DIRTY_DATA_JS,
+        DIRTY_DATA_JS_SNIPPET,
         {"mode": mode, "suffix": LONG_COPY_SUFFIX},
     )
     return result
@@ -495,7 +554,7 @@ def apply_dirty_data_stress(page: Page, mode: str) -> dict[str, Any]:
 
 def revert_dirty_data_stress(page: Page) -> dict[str, Any]:
     """Restore all DOM text nodes and ``dir`` attribute modified by dirty-data stress."""
-    result: dict[str, Any] = page.evaluate(_REVERT_DIRTY_DATA_JS)
+    result: dict[str, Any] = page.evaluate(REVERT_DIRTY_DATA_JS_SNIPPET)
     return result
 
 
@@ -591,7 +650,7 @@ _CHAOS_ROUTES: WeakKeyDictionary[Page, list[tuple[str, Callable[[Route], None]]]
     WeakKeyDictionary()
 )
 
-_SINGULAR_API_SEGMENTS: frozenset[str] = frozenset(
+SINGULAR_API_SEGMENTS: frozenset[str] = frozenset(
     {
         "me",
         "self",
@@ -636,7 +695,8 @@ def _normalize_origin(url: str) -> tuple[str, str] | None:
     return (parts.scheme.lower(), parts.netloc.lower())
 
 
-def _is_singular_endpoint(url: str) -> bool:
+def is_singular_endpoint(url: str) -> bool:
+    """Return True if ``url`` heuristically represents a singular JSON object endpoint."""
     path = urlsplit(url).path.strip("/")
     if not path:
         return True
@@ -646,7 +706,7 @@ def _is_singular_endpoint(url: str) -> bool:
     low = last.lower()
     if not low:
         return True
-    if low in _SINGULAR_API_SEGMENTS:
+    if low in SINGULAR_API_SEGMENTS:
         return True
     if _NUMERIC_OR_HEX_ID_RE.match(last) or _UUID_RE.match(last):
         return True
@@ -690,7 +750,7 @@ def install_network_chaos(
 
         if profile.kind == "empty_json" and is_api:
             stats["intercepted"] += 1
-            body = "{}" if _is_singular_endpoint(req.url) else "[]"
+            body = "{}" if is_singular_endpoint(req.url) else "[]"
             route.fulfill(
                 status=200,
                 content_type="application/json; charset=utf-8",
@@ -858,14 +918,17 @@ _KEYBOARD_INSPECT_JS = r"""
     return false;
   };
 
-  const CLOSE_RE = /\b(?:close|dismiss|cancel|done|ok|exit)\b|[×✕✖]/i;
-  const hasVisibleCloseControl = (modalEl) => {
-    let found = false;
-    const scan = (root) => {
-      if (!root || found) return;
-      const children = root.children || [];
+  const CLOSE_RE =
+    /\b(?:close|dismiss|cancel|done|ok|exit|fermer|schließen|cerrar|chiudi|fechar)\b|[×✕✖⨯✗✘]|閉じる|关闭|닫기/i;
+  const findVisibleCloseSelector = (modalEl, modalDomRoot, modalHostChain, modalLocalSel) => {
+    let foundSel = '';
+    const scan = (node, domRoot, chain) => {
+      if (!node || foundSel) return;
+      const children = node.children || [];
       for (const child of children) {
-        if (found) return;
+        if (foundSel) return;
+        const localSel = buildLocalSelector(child, domRoot);
+        const fullSel = chain.length ? chain.concat(localSel).join(' >> ') : localSel;
         const tag = child.tagName.toLowerCase();
         const role = (child.getAttribute('role') || '').toLowerCase();
         if (
@@ -882,45 +945,66 @@ _KEYBOARD_INSPECT_JS = r"""
             typeof child.className === 'string' ? child.className : '',
           ].join(' ');
           if (form || CLOSE_RE.test(text)) {
-            found = true;
+            foundSel = fullSel;
             return;
           }
         }
+        if (child.shadowRoot) scan(child.shadowRoot, child.shadowRoot, chain.concat(localSel));
+        scan(child, domRoot, chain);
+      }
+    };
+    if (modalEl.shadowRoot) {
+      scan(modalEl.shadowRoot, modalEl.shadowRoot, modalHostChain.concat(modalLocalSel));
+    }
+    scan(modalEl, modalDomRoot, modalHostChain);
+    return foundSel;
+  };
+
+  const countTabbablesInSubtree = (modalEl) => {
+    let count = 0;
+    const scan = (root) => {
+      if (!root) return;
+      const children = root.children || [];
+      for (const child of children) {
+        if (isTabbable(child)) count += 1;
         if (child.shadowRoot) scan(child.shadowRoot);
         scan(child);
       }
     };
     if (modalEl.shadowRoot) scan(modalEl.shadowRoot);
     scan(modalEl);
-    return found;
+    return count;
   };
 
   // Count all tabbable elements and open modals across standard DOM + Shadow DOM
   let totalFocusable = 0;
   const openModals = [];
-  const walk = (root, hostChain) => {
-    if (!root) return;
-    const children = root.children || [];
+  const walk = (node, domRoot, hostChain) => {
+    if (!node) return;
+    const children = node.children || [];
     for (const el of children) {
-      const localSel = buildLocalSelector(el, root);
+      const localSel = buildLocalSelector(el, domRoot);
       const fullSel = hostChain.length ? hostChain.concat(localSel).join(' >> ') : localSel;
       if (isTabbable(el)) {
         totalFocusable += 1;
       }
       if (isOpenModal(el)) {
+        const closeSelector = findVisibleCloseSelector(el, domRoot, hostChain, localSel);
         openModals.push({
           selector: fullSel,
-          hasClose: hasVisibleCloseControl(el),
+          hasClose: Boolean(closeSelector),
+          closeSelector,
+          focusableCount: countTabbablesInSubtree(el),
           el,
         });
       }
       if (el.shadowRoot) {
-        walk(el.shadowRoot, hostChain.concat(localSel));
+        walk(el.shadowRoot, el.shadowRoot, hostChain.concat(localSel));
       }
-      walk(el, hostChain);
+      walk(el, domRoot, hostChain);
     }
   };
-  walk(document, []);
+  walk(document, document, []);
 
   // Inspect deep activeElement (piercing open Shadow DOM)
   let active = document.activeElement;
@@ -966,6 +1050,19 @@ _KEYBOARD_INSPECT_JS = r"""
     }
   }
 
+  const modalCloseSelectors = [];
+  const seenClose = new Set();
+  let modalFocusableCount = 0;
+  for (const m of openModals) {
+    if (m.closeSelector && !seenClose.has(m.closeSelector)) {
+      seenClose.add(m.closeSelector);
+      modalCloseSelectors.push(m.closeSelector);
+    }
+    if (m.focusableCount > modalFocusableCount) {
+      modalFocusableCount = m.focusableCount;
+    }
+  }
+
   return {
     totalFocusable,
     activeSig,
@@ -975,6 +1072,8 @@ _KEYBOARD_INSPECT_JS = r"""
     openModalCount: openModals.length,
     openModalSelectors: openModals.map((m) => m.selector),
     modalHasVisibleClose: openModals.length > 0 ? openModals.every((m) => m.hasClose) : false,
+    modalCloseSelectors,
+    modalFocusableCount,
   };
 }
 """
@@ -984,7 +1083,7 @@ def _detect_focus_trap(
     non_body_trace: list[str],
     total_focusable: int,
 ) -> tuple[bool, str, list[str]]:
-    """Deterministically detect single-element stuck focus or <=2-element focus cycle."""
+    """Deterministically detect single-element stuck focus or <=4-element focus cycle."""
     if len(non_body_trace) < 4:
         return False, "", []
 
@@ -993,23 +1092,32 @@ def _detect_focus_trap(
     if len(set(tail4)) == 1 and total_focusable > 1:
         return True, "focus_stuck_single_element", [tail4[0]]
 
-    # Case 2: cycle of 2 elements repeating >= 4 times (8 steps) while more focusables exist
-    if len(non_body_trace) >= 8 and total_focusable > 2:
-        tail8 = non_body_trace[-8:]
-        a, b = tail8[0], tail8[1]
-        if a != b and tail8 == [a, b] * 4:
-            return True, "focus_cycle_two_elements", [a, b]
+    # Case 2: cycle of 2..4 distinct elements repeating >= 3 times while more focusables exist
+    for cycle_len in (2, 3, 4):
+        reps = 3
+        window_len = cycle_len * reps
+        if len(non_body_trace) >= window_len and total_focusable > cycle_len:
+            tail = non_body_trace[-window_len:]
+            period = tail[:cycle_len]
+            if len(set(period)) == cycle_len and tail == period * reps:
+                reason = (
+                    "focus_cycle_two_elements"
+                    if cycle_len == 2
+                    else f"focus_cycle_{cycle_len}_elements"
+                )
+                return True, reason, list(period)
 
     return False, "", []
 
 
 def run_keyboard_a11y_probe(page: Page, *, max_tabs: int = 20) -> dict[str, Any]:
-    """Deterministically probe Tab order, focus traps, Escape modal dismissal, and focus rings."""
+    """Deterministically probe Tab order, focus traps, Escape/Close modal dismissal, and focus rings."""
     tabs_budget = max(0, int(max_tabs))
     before_state: dict[str, Any] = page.evaluate(_KEYBOARD_INSPECT_JS)
     open_modals_before = int(before_state["openModalCount"])
     modal_has_visible_close = bool(before_state["modalHasVisibleClose"])
     open_modal_selectors = list(before_state["openModalSelectors"])
+    modal_focusable_count = int(before_state.get("modalFocusableCount", 0))
     total_focusable = int(before_state["totalFocusable"])
 
     visited_sequence: list[str] = []
@@ -1033,6 +1141,11 @@ def run_keyboard_a11y_probe(page: Page, *, max_tabs: int = 20) -> dict[str, Any]
 
     open_modals_after_escape = open_modals_before
     modal_closed_on_escape = False
+    close_button_attempted = False
+    close_button_selector = ""
+    open_modals_after_close_click = open_modals_before
+    modal_closed_on_close_button = False
+
     if open_modals_before > 0:
         page.keyboard.press("Escape")
         page.evaluate(
@@ -1040,28 +1153,65 @@ def run_keyboard_a11y_probe(page: Page, *, max_tabs: int = 20) -> dict[str, Any]
         )
         after_esc: dict[str, Any] = page.evaluate(_KEYBOARD_INSPECT_JS)
         open_modals_after_escape = int(after_esc["openModalCount"])
+        open_modals_after_close_click = open_modals_after_escape
         modal_closed_on_escape = open_modals_after_escape < open_modals_before
+
+        # Live close-button verification when Escape did not dismiss the modal
+        if not modal_closed_on_escape and modal_has_visible_close:
+            close_selectors = list(
+                after_esc.get("modalCloseSelectors")
+                or before_state.get("modalCloseSelectors")
+                or []
+            )
+            if close_selectors:
+                close_button_selector = str(close_selectors[0])
+                close_button_attempted = True
+                try:
+                    page.locator(close_button_selector).first.click(timeout=1500)
+                except PlaywrightError:
+                    pass
+                try:
+                    page.evaluate(
+                        "() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))"
+                    )
+                    after_close: dict[str, Any] = page.evaluate(_KEYBOARD_INSPECT_JS)
+                    open_modals_after_close_click = int(after_close["openModalCount"])
+                    modal_closed_on_close_button = (
+                        open_modals_after_close_click < open_modals_before
+                    )
+                except PlaywrightError:
+                    pass
 
     trap_detected, trap_reason, trap_elements = _detect_focus_trap(
         non_body_trace, total_focusable
     )
     # Intentional focus containment inside an accessible modal is ONLY valid when:
-    # (a) Escape actually closes the modal, AND (b) Tab cycles across >= 2 controls inside it
-    # (never stuck on a single input unable to reach the Close button!).
+    # (a) the modal is actually dismissible (Escape or working Close button), AND
+    # (b) Tab cycles across >= 2 controls inside it (or it genuinely has only 1 focusable control).
+    modal_dismissible = modal_closed_on_escape or modal_closed_on_close_button
+    trap_unique_len = len(set(trap_elements))
+    trap_window = len(trap_elements) * (4 if len(trap_elements) == 1 else 3)
     if (
         trap_detected
         and open_modals_before > 0
-        and modal_closed_on_escape
-        and len(set(trap_elements)) >= 2
+        and modal_dismissible
+        and (trap_unique_len >= 2 or (trap_unique_len == 1 and modal_focusable_count == 1))
         and non_body_in_modal
-        and all(non_body_in_modal[-len(trap_elements) * 4 :])
+        and len(non_body_in_modal) >= trap_window
+        and all(non_body_in_modal[-trap_window:])
     ):
         trap_detected = False
         trap_reason = ""
         trap_elements = []
 
-    modal_unclosable = open_modals_before > 0 and (not modal_closed_on_escape) and (
-        (not modal_has_visible_close) or (trap_detected and len(set(trap_elements)) <= 1)
+    modal_unclosable = (
+        open_modals_before > 0
+        and (not modal_closed_on_escape)
+        and (
+            (not modal_has_visible_close)
+            or (close_button_attempted and not modal_closed_on_close_button)
+            or (trap_detected and len(set(trap_elements)) <= 1)
+        )
     )
     unclosable_modal_selectors = open_modal_selectors if modal_unclosable else []
 
@@ -1077,6 +1227,10 @@ def run_keyboard_a11y_probe(page: Page, *, max_tabs: int = 20) -> dict[str, Any]
         "open_modals_after_escape": open_modals_after_escape,
         "modal_has_visible_close": modal_has_visible_close,
         "modal_closed_on_escape": modal_closed_on_escape,
+        "close_button_attempted": close_button_attempted,
+        "close_button_selector": close_button_selector,
+        "open_modals_after_close_click": open_modals_after_close_click,
+        "modal_closed_on_close_button": modal_closed_on_close_button,
         "modal_unclosable": modal_unclosable,
         "unclosable_modal_selectors": unclosable_modal_selectors,
         "missing_focus_ring_elements": missing_focus_ring_elements,
@@ -1085,9 +1239,12 @@ def run_keyboard_a11y_probe(page: Page, *, max_tabs: int = 20) -> dict[str, Any]
 
 
 __all__ = [
+    "DIRTY_DATA_JS_SNIPPET",
     "DIRTY_DATA_MODES",
     "LONG_COPY_SUFFIX",
     "LONG_UNBROKEN_160",
+    "REVERT_DIRTY_DATA_JS_SNIPPET",
+    "SINGULAR_API_SEGMENTS",
     "TYPED_INPUT_CORPUS",
     "XSS_CANARY_IMG",
     "apply_dirty_data_stress",
@@ -1095,6 +1252,7 @@ __all__ = [
     "clear_network_chaos",
     "generate_input_steps",
     "install_network_chaos",
+    "is_singular_endpoint",
     "revert_dirty_data_stress",
     "run_keyboard_a11y_probe",
 ]

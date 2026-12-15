@@ -9,10 +9,13 @@ import hashlib
 import json
 import re
 import time
+from collections.abc import Callable
+from dataclasses import replace
 from typing import Any
 from urllib.parse import parse_qsl, urljoin, urlsplit
+from weakref import WeakKeyDictionary
 
-from playwright.sync_api import Error as PlaywrightError, Page
+from playwright.sync_api import Error as PlaywrightError, Page, Route
 
 from pixelcritic.fuzzer.adversary import (
     apply_dirty_data_stress,
@@ -40,25 +43,27 @@ _UUID_RE = re.compile(
     r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b"
 )
 _LONG_HEX_RE = re.compile(r"\b[0-9a-fA-F]{16,}\b")
-_STANDALONE_NUM_RE = re.compile(r"(?<![A-Za-z_])\d+(?:[.,]\d+)*(?![A-Za-z_])")
+_LARGE_NUM_RE = re.compile(
+    r"(?<![A-Za-z_])(?:\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d{4,}(?:\.\d+)?|\d+\.\d{4,})(?![A-Za-z_])"
+)
 _MULTI_SPACE_RE = re.compile(r"\s+")
 
 
 def _normalize_volatile_text(text: str, *, max_len: int = 80) -> str:
-    """Strip dynamic clocks, ISO timestamps, UUIDs, hex tokens, and volatile numbers."""
+    """Strip clocks, ISO timestamps, UUIDs, long hex, and large numbers while preserving small counters (0-999)."""
     if not text:
         return ""
     out = _ISO_TS_RE.sub("<TS>", text)
     out = _UUID_RE.sub("<UUID>", out)
     out = _CLOCK_TIME_RE.sub("<TIME>", out)
     out = _LONG_HEX_RE.sub("<HEX>", out)
-    out = _STANDALONE_NUM_RE.sub("<NUM>", out)
+    out = _LARGE_NUM_RE.sub("<NUM>", out)
     out = _MULTI_SPACE_RE.sub(" ", out).strip().lower()
     return out[:max_len]
 
 
 def _normalize_url_for_hash(url: str) -> dict[str, Any]:
-    """Normalize URL to (pathname, sorted query keys, normalized fragment)."""
+    """Normalize URL to (pathname, sorted normalized query pairs, normalized fragment)."""
     parts = urlsplit(url or "")
     scheme = parts.scheme.lower()
     if scheme in ("http", "https"):
@@ -70,10 +75,16 @@ def _normalize_url_for_hash(url: str) -> dict[str, Any]:
             else:
                 norm_segs.append(seg.lower())
         pathname = "/" + "/".join(norm_segs)
-        query_keys = sorted({k for k, _ in parse_qsl(parts.query, keep_blank_values=True)})
+        norm_query = sorted(
+            [
+                k.strip().lower()[:32],
+                _normalize_volatile_text(v, max_len=32),
+            ]
+            for k, v in parse_qsl(parts.query, keep_blank_values=True)
+        )
         return {
             "pathname": pathname,
-            "query_keys": query_keys,
+            "query": norm_query,
             "hash": _normalize_volatile_text(parts.fragment, max_len=64),
         }
     return {
@@ -176,16 +187,40 @@ _STATE_SNAPSHOT_JS = r"""
     return false;
   };
 
+  const BLOCK_CHILD_TAGS = new Set([
+    'div', 'section', 'article', 'main', 'nav', 'header', 'footer', 'aside',
+    'ul', 'ol', 'li', 'table', 'thead', 'tbody', 'tr', 'form', 'fieldset', 'dialog',
+    'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'p', 'pre', 'blockquote',
+  ]);
+  const STATUS_ROLES = new Set(['status', 'alert', 'log', 'progressbar', 'meter']);
+
+  const isCompactMetricContainer = (el) => {
+    const tag = el.tagName.toLowerCase();
+    if (tag === 'script' || tag === 'style' || tag === 'noscript' || tag === 'svg' || tag === 'option') {
+      return false;
+    }
+    if (el.children.length > 3) return false;
+    for (const ch of el.children) {
+      const ctag = ch.tagName.toLowerCase();
+      if (BLOCK_CHILD_TAGS.has(ctag) || isInteractive(ch)) return false;
+      if (ch.children && ch.children.length > 0) return false;
+    }
+    const txt = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
+    if (!txt || txt.length > 64) return false;
+    return /\d/.test(txt);
+  };
+
   const signatures = [];
   let openDialogCount = 0;
 
-  const walk = (root, inShadow) => {
+  const walk = (root, inShadow, insideMetric) => {
     if (!root) return;
     const children = root.children || [];
     for (const el of children) {
       const tag = el.tagName.toLowerCase();
       const role = (el.getAttribute('role') || '').trim().toLowerCase().split(/\s+/)[0] || '';
       const visible = isVisible(el);
+      let capturedMetric = insideMetric;
 
       if (visible) {
         const isModal =
@@ -225,7 +260,8 @@ _STATE_SNAPSHOT_JS = r"""
           });
         }
 
-        if (isInteractive(el)) {
+        const interactive = isInteractive(el);
+        if (interactive) {
           const states = [];
           for (const attr of ['aria-expanded', 'aria-selected', 'aria-checked', 'aria-pressed', 'aria-current']) {
             const v = el.getAttribute(attr);
@@ -244,16 +280,33 @@ _STATE_SNAPSHOT_JS = r"""
             inShadow,
           });
         }
+
+        const isStatusNode =
+          tag === 'output' || STATUS_ROLES.has(role) || el.hasAttribute('aria-live');
+        if (!isHeading && !interactive && !insideMetric && (isStatusNode || (!isLandmark && isCompactMetricContainer(el)))) {
+          const metricText = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 64);
+          if (metricText) {
+            signatures.push({
+              kind: isStatusNode ? 'status' : 'metric',
+              tag,
+              role,
+              state: '',
+              text: metricText,
+              inShadow,
+            });
+            capturedMetric = true;
+          }
+        }
       }
 
       if (el.shadowRoot) {
-        walk(el.shadowRoot, true);
+        walk(el.shadowRoot, true, capturedMetric);
       }
-      walk(el, inShadow);
+      walk(el, inShadow, capturedMetric);
     }
   };
 
-  walk(document, false);
+  walk(document, false, false);
 
   return {
     url: window.location.href || '',
@@ -266,12 +319,13 @@ _STATE_SNAPSHOT_JS = r"""
 
 
 def compute_state_hash(page: Page) -> str:
-    """Compute a stable AFL-style DOM-coverage SHA-256 fingerprint for ``page``.
+    """Compute a stable DOM-coverage SHA-256 fingerprint for ``page``.
 
-    Hashes normalized URL (pathname + sorted query keys + normalized hash),
-    visible open dialog/modal count, sorted visible landmark/heading/control
-    signatures, and normalized document title — stripping volatile numbers,
-    clocks, timestamps, and UUIDs.
+    Hashes normalized URL (pathname + sorted non-UUID query param pairs +
+    normalized hash), visible open dialog/modal count, document-ordered visible
+    landmark/heading/control/counter signatures, and normalized document title —
+    stripping clocks, ISO timestamps, UUIDs, and large volatile numbers while
+    preserving small structural counters (0-999) and document order.
     """
     raw: dict[str, Any] = page.evaluate(_STATE_SNAPSHOT_JS)
     norm_sigs: list[str] = []
@@ -288,7 +342,6 @@ def compute_state_hash(page: Page) -> str:
             ]
         )
         norm_sigs.append(token)
-    norm_sigs.sort()
 
     payload = {
         "url": _normalize_url_for_hash(str(raw.get("url", ""))),
@@ -334,6 +387,7 @@ def classify_destructive_control(
     el_id: str = "",
     name: str = "",
     href: str = "",
+    action: str = "",
     class_name: str = "",
     http_method: str = "",
     hx_delete: bool = False,
@@ -355,6 +409,7 @@ def classify_destructive_control(
         ("id", el_id),
         ("name", name),
         ("href", href),
+        ("action", action),
         ("class", class_name),
     )
     for field_name, raw_val in fields:
@@ -373,6 +428,118 @@ def classify_destructive_control(
             return True, f"mutating_method:{hx_mutating.lower()}"
 
     return False, ""
+
+
+# ---------------------------------------------------------------------------
+# Network-Level Safe-Mode Mutation Guard & Localhost Check
+# ---------------------------------------------------------------------------
+
+MUTATING_HTTP_METHODS: frozenset[str] = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+
+_MUTATION_GUARD_ROUTES: WeakKeyDictionary[Page, list[tuple[str, Callable[[Route], None]]]] = (
+    WeakKeyDictionary()
+)
+
+
+def is_localhost_url(url: str) -> bool:
+    """Return True for local loopback targets (localhost, 127.0.0.1, ::1) and file:// URIs."""
+    raw = (url or "").strip()
+    if not raw:
+        return False
+    parts = urlsplit(raw)
+    scheme = parts.scheme.lower()
+    if scheme == "file":
+        return True
+    if scheme in ("http", "https"):
+        host = (parts.hostname or "").lower().rstrip(".")
+        return host in ("localhost", "127.0.0.1", "::1")
+    return False
+
+
+def install_mutation_guard(
+    page: Page,
+    *,
+    target_origin: str = "",
+    allow_mutations: bool = False,
+    block_http_mutations: bool | None = None,
+) -> dict[str, Any]:
+    """Install a Playwright route guard that intercepts mutating HTTP requests in safe mode.
+
+    When blocking is enabled (default when ``allow_mutations=False``, or explicitly
+    controlled via ``block_http_mutations``), same-origin ``POST``, ``PUT``, ``PATCH``,
+    and ``DELETE`` requests are fulfilled safely with HTTP 403, header
+    ``X-PixelCritic-SafeMode-Blocked: 1``, and body ``{"blocked_by":"pixelcritic_safe_mode"}``
+    while incrementing ``stats["blocked"]``.
+    """
+    clear_mutation_guard(page)
+
+    effective_block = (
+        (not allow_mutations)
+        if block_http_mutations is None
+        else bool(block_http_mutations)
+    )
+    stats: dict[str, Any] = {"blocked": 0, "methods": {}, "urls": []}
+    if not effective_block:
+        return {
+            "installed": False,
+            "target_origin": target_origin,
+            "allow_mutations": bool(allow_mutations),
+            "block_http_mutations": False,
+            "stats": stats,
+        }
+
+    expected_origin = _origin_tuple(target_origin)
+    pattern = "**/*"
+
+    def _handle(route: Route) -> None:
+        req = route.request
+        method = (req.method or "GET").upper()
+        if method not in MUTATING_HTTP_METHODS:
+            route.fallback()
+            return
+
+        req_origin = _origin_tuple(req.url)
+        if expected_origin is not None:
+            if req_origin != expected_origin:
+                route.fallback()
+                return
+        elif req_origin is None:
+            route.fallback()
+            return
+
+        stats["blocked"] = int(stats["blocked"]) + 1
+        methods_map: dict[str, int] = stats["methods"]
+        methods_map[method] = methods_map.get(method, 0) + 1
+        urls_list: list[str] = stats["urls"]
+        if len(urls_list) < 50:
+            urls_list.append(f"{method} {req.url}")
+
+        route.fulfill(
+            status=403,
+            content_type="application/json; charset=utf-8",
+            headers={"X-PixelCritic-SafeMode-Blocked": "1"},
+            body='{"blocked_by":"pixelcritic_safe_mode"}',
+        )
+
+    page.route(pattern, _handle)
+    _MUTATION_GUARD_ROUTES[page] = [(pattern, _handle)]
+    return {
+        "installed": True,
+        "target_origin": target_origin,
+        "allow_mutations": bool(allow_mutations),
+        "block_http_mutations": True,
+        "stats": stats,
+    }
+
+
+def clear_mutation_guard(page: Page) -> None:
+    """Remove any mutation guard route handlers previously installed on ``page``."""
+    handlers = _MUTATION_GUARD_ROUTES.pop(page, [])
+    for pattern, handler in handlers:
+        try:
+            page.unroute(pattern, handler)
+        except PlaywrightError:
+            pass
 
 
 def _origin_tuple(url: str) -> tuple[str, str] | None:
@@ -446,6 +613,14 @@ _DISCOVER_ENTRY_POINTS_JS = r"""
     if (nameAttr && (tag === 'input' || tag === 'select' || tag === 'textarea' || tag === 'button' || tag === 'form')) {
       const sel = `${tag}[name="${nameAttr.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"]`;
       if (safeQueryCount(root, sel) === 1) return sel;
+      if (tag === 'input') {
+        const itype = (el.getAttribute('type') || 'text').toLowerCase();
+        const valAttr = el.getAttribute('value');
+        if ((itype === 'radio' || itype === 'checkbox') && valAttr !== null && valAttr !== '') {
+          const pairSel = `input[name="${nameAttr.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"][value="${valAttr.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"]`;
+          if (safeQueryCount(root, pairSel) === 1) return pairSel;
+        }
+      }
     }
     const ariaLabel = el.getAttribute('aria-label');
     if (ariaLabel) {
@@ -618,6 +793,10 @@ _DISCOVER_ENTRY_POINTS_JS = r"""
       }
       const ph = (el.getAttribute('placeholder') || '').trim();
       if (ph) return ph.slice(0, 120);
+      if (itype === 'checkbox' || itype === 'radio') {
+        const valAttr = (el.getAttribute('value') || '').trim();
+        if (valAttr && valAttr.toLowerCase() !== 'on') return valAttr.slice(0, 120);
+      }
       return (el.getAttribute('name') || el.getAttribute('title') || '').trim().slice(0, 120);
     }
 
@@ -637,13 +816,33 @@ _DISCOVER_ENTRY_POINTS_JS = r"""
   };
 
   const results = [];
+  const formsBySel = {};
   let order = 0;
 
-  const walk = (root, hostChain) => {
-    if (!root) return;
-    const children = root.children || [];
+  const extractFormMeta = (formEl, formRoot) => {
+    const hxMutating = formEl.hasAttribute('hx-put')
+      ? 'hx-put'
+      : formEl.hasAttribute('hx-patch')
+        ? 'hx-patch'
+        : '';
+    return {
+      label: getLabel(formEl, formRoot),
+      aria_label: (formEl.getAttribute('aria-label') || '').trim(),
+      el_id: formEl.id || '',
+      name: (formEl.getAttribute('name') || '').trim(),
+      action: (formEl.getAttribute('action') || '').trim(),
+      class_name: typeof formEl.className === 'string' ? formEl.className : '',
+      http_method: (formEl.getAttribute('method') || '').trim(),
+      hx_delete: formEl.hasAttribute('hx-delete'),
+      hx_mutating: hxMutating,
+    };
+  };
+
+  const walk = (node, domRoot, hostChain) => {
+    if (!node) return;
+    const children = node.children || [];
     for (const el of children) {
-      const localSel = buildLocalSelector(el, root);
+      const localSel = buildLocalSelector(el, domRoot);
       const fullSel = hostChain.length ? hostChain.concat(localSel).join(' >> ') : localSel;
 
       if (isInteractive(el) && isVisible(el) && !isDisabled(el)) {
@@ -651,12 +850,21 @@ _DISCOVER_ENTRY_POINTS_JS = r"""
         const rect = el.getBoundingClientRect();
         let formSel = '';
         let httpMethod = '';
+        let formAction = '';
         const ownerForm = tag === 'form' ? el : el.form || (el.closest && el.closest('form'));
         if (ownerForm) {
           const formRoot = ownerForm.getRootNode();
+          const formLocal = buildLocalSelector(ownerForm, formRoot);
+          const resolvedFormSel = hostChain.length
+            ? hostChain.concat(formLocal).join(' >> ')
+            : formLocal;
           if (tag !== 'form') {
-            const formLocal = buildLocalSelector(ownerForm, formRoot);
-            formSel = hostChain.length ? hostChain.concat(formLocal).join(' >> ') : formLocal;
+            formSel = resolvedFormSel;
+          } else {
+            formAction = (ownerForm.getAttribute('action') || '').trim();
+          }
+          if (resolvedFormSel && !formsBySel[resolvedFormSel]) {
+            formsBySel[resolvedFormSel] = extractFormMeta(ownerForm, formRoot);
           }
           httpMethod =
             (el.getAttribute('formmethod') || ownerForm.getAttribute('method') || '').trim();
@@ -677,11 +885,12 @@ _DISCOVER_ENTRY_POINTS_JS = r"""
               : tag === 'button'
                 ? (el.getAttribute('type') || '').toLowerCase()
                 : '',
-          label: getLabel(el, root),
+          label: getLabel(el, domRoot),
           aria_label: (el.getAttribute('aria-label') || '').trim(),
           el_id: el.id || '',
           name: (el.getAttribute('name') || '').trim(),
           href: (el.getAttribute('href') || '').trim(),
+          action: formAction,
           class_name: typeof el.className === 'string' ? el.className : '',
           in_shadow_dom: hostChain.length > 0,
           shadow_host_chain: hostChain.slice(),
@@ -701,14 +910,14 @@ _DISCOVER_ENTRY_POINTS_JS = r"""
       }
 
       if (el.shadowRoot) {
-        walk(el.shadowRoot, hostChain.concat(localSel));
+        walk(el.shadowRoot, el.shadowRoot, hostChain.concat(localSel));
       }
-      walk(el, hostChain);
+      walk(el, domRoot, hostChain);
     }
   };
 
-  walk(document, []);
-  return results;
+  walk(document, document, []);
+  return { items: results, forms: formsBySel };
 }
 """
 
@@ -723,15 +932,36 @@ def discover_entry_points(
     """Discover all visible, enabled interactive controls across standard DOM and open Shadow DOM.
 
     - Classifies destructive controls (``is_destructive=True``, ``destructive_reason``)
-      so callers can report and safely skip them without losing visibility.
+      and propagates any destructive ``<form>``'s flag directly onto ALL child
+      ``<input>``/``<textarea>``/``<select>``/``<button>`` controls belonging to that form.
     - Filters cross-origin ``a[href]`` links using ``same_origin`` (or ``page.url``
       origin when HTTP/HTTPS) so crawlers never escape to third-party domains.
     - Returns entries in 100% deterministic ``(dom_order, role, selector)`` order.
     """
-    raw_items: list[dict[str, Any]] = page.evaluate(_DISCOVER_ENTRY_POINTS_JS)
+    raw_payload: dict[str, Any] = page.evaluate(_DISCOVER_ENTRY_POINTS_JS)
+    raw_items: list[dict[str, Any]] = list(raw_payload.get("items", []))
+    raw_forms: dict[str, dict[str, Any]] = dict(raw_payload.get("forms", {}))
     page_url = page.url or ""
     expected_origin = _origin_tuple(same_origin) if same_origin else _origin_tuple(page_url)
     base_url = page_url if _origin_tuple(page_url) is not None else (same_origin or "")
+
+    destructive_forms: dict[str, str] = {}
+    for form_sel, form_meta in raw_forms.items():
+        form_destructive, form_reason = classify_destructive_control(
+            label=str(form_meta.get("label", "")),
+            aria_label=str(form_meta.get("aria_label", "")),
+            el_id=str(form_meta.get("el_id", "")),
+            name=str(form_meta.get("name", "")),
+            action=str(form_meta.get("action", "")),
+            class_name=str(form_meta.get("class_name", "")),
+            http_method=str(form_meta.get("http_method", "")),
+            hx_delete=bool(form_meta.get("hx_delete", False)),
+            hx_mutating=str(form_meta.get("hx_mutating", "")),
+            safe_mode=safe_mode,
+            allow_mutations=allow_mutations,
+        )
+        if form_destructive:
+            destructive_forms[form_sel] = form_reason
 
     entries: list[EntryPoint] = []
     seen_selectors: set[str] = set()
@@ -753,6 +983,7 @@ def discover_entry_points(
             el_id=str(item.get("el_id", "")),
             name=str(item.get("name", "")),
             href=href,
+            action=str(item.get("action", "")),
             class_name=str(item.get("class_name", "")),
             http_method=str(item.get("http_method", "")),
             hx_delete=bool(item.get("hx_delete", False)),
@@ -760,6 +991,8 @@ def discover_entry_points(
             safe_mode=safe_mode,
             allow_mutations=allow_mutations,
         )
+        if tag == "form" and is_destructive and sel not in destructive_forms:
+            destructive_forms[sel] = reason
 
         raw_bbox = item.get("bbox", [0, 0, 0, 0])
         bbox = (
@@ -786,8 +1019,60 @@ def discover_entry_points(
         seen_selectors.add(sel)
         entries.append(ep)
 
+    # Propagate destructive <form> classification directly onto all child form controls
+    if destructive_forms:
+        propagated: list[EntryPoint] = []
+        for ep in entries:
+            if (
+                not ep.is_destructive
+                and ep.form_selector
+                and ep.form_selector in destructive_forms
+            ):
+                propagated.append(
+                    replace(
+                        ep,
+                        is_destructive=True,
+                        destructive_reason=f"parent_form:{destructive_forms[ep.form_selector]}",
+                    )
+                )
+            else:
+                propagated.append(ep)
+        entries = propagated
+
     entries.sort(key=lambda e: (e.dom_order, e.role, e.selector))
     return entries
+
+
+def resolve_select_options(
+    page: Page,
+    selector: str,
+    *,
+    timeout_ms: int = 4000,
+) -> list[str]:
+    """Return concrete enabled ``<option>`` values for ``selector`` (DOM or Shadow DOM)."""
+    if not selector:
+        return []
+    try:
+        raw = page.locator(selector).first.evaluate(
+            """(sel) => {
+              if (!sel || sel.tagName.toLowerCase() !== 'select') return [];
+              const opts = Array.from(sel.options || []);
+              return opts
+                .filter((o) => {
+                  if (o.disabled) return false;
+                  const parent = o.parentElement;
+                  if (parent && parent.tagName === 'OPTGROUP' && parent.disabled) return false;
+                  return true;
+                })
+                .map((o) => String(o.value));
+            }""",
+            timeout=timeout_ms,
+        )
+        if isinstance(raw, list):
+            return [str(v) for v in raw]
+    except PlaywrightError:
+        pass
+    return []
 
 
 # ---------------------------------------------------------------------------
@@ -1238,13 +1523,23 @@ def execute_action_step(
             try:
                 loc.fill(step.value, timeout=timeout_ms)
             except PlaywrightError:
-                # Fallback for adversarial values rejected by strict native input masks
+                # Fallback for adversarial values rejected by strict native input masks;
+                # uses native prototype value setter so React/Vue controlled inputs observe it.
                 loc.evaluate(
                     """(el, val) => {
                       if (el.isContentEditable) {
                         el.textContent = val;
                       } else {
-                        el.value = val;
+                        const proto =
+                          el.tagName === 'TEXTAREA'
+                            ? window.HTMLTextAreaElement && window.HTMLTextAreaElement.prototype
+                            : window.HTMLInputElement && window.HTMLInputElement.prototype;
+                        const desc = proto && Object.getOwnPropertyDescriptor(proto, 'value');
+                        if (desc && typeof desc.set === 'function') {
+                          desc.set.call(el, val);
+                        } else {
+                          el.value = val;
+                        }
                       }
                       el.dispatchEvent(new Event('input', { bubbles: true }));
                       el.dispatchEvent(new Event('change', { bubbles: true }));
@@ -1257,25 +1552,44 @@ def execute_action_step(
         elif kind == "select":
             loc = page.locator(step.selector).first
             strategy = str(step.meta.get("select_strategy", "")).lower()
+            if not strategy and step.value.strip().lower() in ("first", "last"):
+                opts = resolve_select_options(page, step.selector, timeout_ms=timeout_ms)
+                if step.value not in opts:
+                    strategy = step.value.strip().lower()
             if strategy in ("first", "last"):
-                chosen_index = loc.evaluate(
+                chosen = loc.evaluate(
                     """(sel, strat) => {
                       const opts = Array.from(sel.options || []);
                       const enabled = opts
-                        .map((o, i) => ({ i, disabled: o.disabled }))
+                        .map((o, i) => ({
+                          i,
+                          value: String(o.value),
+                          disabled: o.disabled || Boolean(
+                            o.parentElement &&
+                            o.parentElement.tagName === 'OPTGROUP' &&
+                            o.parentElement.disabled
+                          ),
+                        }))
                         .filter((o) => !o.disabled);
-                      if (!enabled.length) return -1;
-                      return strat === 'last' ? enabled[enabled.length - 1].i : enabled[0].i;
+                      if (!enabled.length) return null;
+                      return strat === 'last' ? enabled[enabled.length - 1] : enabled[0];
                     }""",
                     strategy,
                     timeout=timeout_ms,
                 )
-                if isinstance(chosen_index, int) and chosen_index >= 0:
-                    loc.select_option(index=chosen_index, timeout=timeout_ms)
+                if isinstance(chosen, dict) and isinstance(chosen.get("i"), int) and chosen["i"] >= 0:
+                    loc.select_option(index=chosen["i"], timeout=timeout_ms)
+                    out["resolved_value"] = str(chosen.get("value", ""))
+                    out["resolved_index"] = int(chosen["i"])
                     out["aria_changed"] = True
                     out["dom_mutated"] = True
+                else:
+                    out["ok"] = False
+                    out["error"] = f"No enabled options available for select {step.selector!r}"
             else:
-                loc.select_option(step.value, timeout=timeout_ms)
+                selected_vals = loc.select_option(step.value, timeout=timeout_ms)
+                resolved_val = selected_vals[0] if selected_vals else step.value
+                out["resolved_value"] = str(resolved_val)
                 out["aria_changed"] = True
                 out["dom_mutated"] = True
 
@@ -1371,8 +1685,13 @@ def execute_action_step(
 
 __all__ = [
     "DESTRUCTIVE_PATTERN",
+    "MUTATING_HTTP_METHODS",
     "classify_destructive_control",
+    "clear_mutation_guard",
     "compute_state_hash",
     "discover_entry_points",
     "execute_action_step",
+    "install_mutation_guard",
+    "is_localhost_url",
+    "resolve_select_options",
 ]

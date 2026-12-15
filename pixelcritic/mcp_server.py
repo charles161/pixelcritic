@@ -347,11 +347,13 @@ def pixelcritic_fuzz_app(
     seed: int = 42,
     max_states: int = 12,
     max_actions: int = 40,
+    max_depth: int = 3,
     time_budget_s: float = 35.0,
+    storage_state_path: str | None = None,
     out_dir: str | None = None,
     repo_root: str | None = None,
 ) -> dict[str, Any]:
-    """Autonomously explore entry points, fuzz inputs/API/viewports/a11y, and return proven exploits + repros."""
+    """Explore an app's UI states, stress edge cases, and generate reproducible Playwright tests."""
     from pixelcritic.fuzzer.runner import fuzz_target
 
     cleaned = target.strip()
@@ -363,8 +365,10 @@ def pixelcritic_fuzz_app(
         vectors=tuple(vectors),
         max_states=int(max_states),
         max_actions=int(max_actions),
+        max_depth=int(max_depth),
         time_budget_s=float(time_budget_s),
         allow_network=is_url,
+        storage_state_path=storage_state_path,
         out_dir=out_dir,
         repo_root=repo_root,
     )

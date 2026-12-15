@@ -651,12 +651,22 @@ _DETECT_DEFECTS_JS: str = (
     const effDisplay = getEffectiveDisplay(el);
     if (effDisplay === "none") continue;
     if (st.visibility === "hidden" || st.visibility === "collapse") continue;
+    if (st.contentVisibility === "hidden") continue;
+    const closedDetails = el.closest ? el.closest("details:not([open])") : null;
+    if (closedDetails && el !== closedDetails && !(el.closest && el.closest("summary"))) continue;
     const effOp = getEffectiveOpacity(el);
     if (effOp < 0.05) continue;
 
     const rect = el.getBoundingClientRect();
     const isBrokenCandidate = tag === "img" && (!el.complete || el.naturalWidth === 0 || el.naturalHeight === 0);
-    if (!isBrokenCandidate && (rect.width < 1 || rect.height < 1)) continue;
+    if (!isBrokenCandidate) {
+      if (typeof el.checkVisibility === "function") {
+        try {
+          if (!el.checkVisibility({ contentVisibilityAuto: true })) continue;
+        } catch (_e) {}
+      }
+      if (rect.width < 1 || rect.height < 1) continue;
+    }
 
     const inFold = rect.right > 0 && rect.left < vw && rect.bottom > 0 && rect.top < vh;
     const nearFold = rect.bottom >= 0 && rect.top < vh;
@@ -708,11 +718,14 @@ _DETECT_DEFECTS_JS: str = (
   // 1. horizontal_overflow (critical)
   // =========================================================================
   if (docScrollWidth > vw + 2) {
+    const isDocRtl = (window.getComputedStyle(docEl).direction || "").toLowerCase() === "rtl";
     const offenders = [];
     for (const rec of metaList) {
-      if (rec.rect.right > vw + 2 || rec.rect.left < -2) {
+      const overflowsRight = rec.rect.right > vw + 2;
+      const overflowsLeft = isDocRtl && rec.rect.left < -2;
+      if (overflowsRight || overflowsLeft) {
         if (isClippedByOverflowAncestor(rec.el, "x")) continue;
-        const amt = Math.max(rec.rect.right - vw, -rec.rect.left);
+        const amt = Math.max(overflowsRight ? rec.rect.right - vw : 0, overflowsLeft ? -rec.rect.left : 0);
         offenders.push({ rec, amt });
       }
     }
@@ -754,6 +767,18 @@ _DETECT_DEFECTS_JS: str = (
     const hidesX = ovX === "hidden" || ovX === "clip";
     const hidesY = ovY === "hidden" || ovY === "clip";
     if (!hidesX && !hidesY) continue;
+
+    // Skip standard visually-hidden accessibility (.sr-only) spans/elements
+    const clipVal = (rec.st.clip || "").replace(/\s+/g, "");
+    const clipPathVal = (rec.st.clipPath || "").replace(/\s+/g, "");
+    const isSrOnly =
+      (rec.rect.width <= 2 && rec.rect.height <= 2 && hidesX && hidesY) ||
+      clipVal === "rect(0px,0px,0px,0px)" ||
+      clipVal === "rect(1px,1px,1px,1px)" ||
+      clipPathVal.includes("inset(50%)") ||
+      rec.el.classList.contains("sr-only") ||
+      rec.el.classList.contains("visually-hidden");
+    if (isSrOnly) continue;
 
     const isInputControl = rec.tag === "input" || rec.tag === "textarea";
     const textContent = isInputControl ? String(rec.el.value || rec.el.placeholder || "").trim() : rec.fullTxt;
@@ -850,7 +875,19 @@ _DETECT_DEFECTS_JS: str = (
     if (Number.isFinite(zi) && zi >= 10) return true;
     const bgCol = parseColor(st.backgroundColor);
     const hasSurface = bgCol.a >= 0.25 || (st.backgroundImage && st.backgroundImage !== "none");
-    return hasSurface && fullTxt.length > 0;
+    if (hasSurface && fullTxt.length > 0) return true;
+    // Recognize transparent position:absolute wrappers (z-index >= 1) whose direct child paints an opaque popover/flyout surface (e.g., Bootstrap collapse-inner)
+    if (Number.isFinite(zi) && zi >= 1 && fullTxt.length > 0) {
+      for (const ch of Array.from(el.children || [])) {
+        const cs = window.getComputedStyle(ch);
+        const cBg = parseColor(cs.backgroundColor);
+        const cHasShadow = cs.boxShadow && cs.boxShadow !== "none";
+        if (cBg.a >= 0.75 || (cHasShadow && cBg.a >= 0.25)) {
+          return true;
+        }
+      }
+    }
+    return false;
   };
 
   const getFixedStickyRoot = (el) => {
@@ -931,6 +968,28 @@ _DETECT_DEFECTS_JS: str = (
       if (minArea <= 0) continue;
       const ratio = interArea / minArea;
       if (ratio <= 0.12) continue;
+
+      // For wrapped display:inline elements (e.g., adjacent <a> links across line breaks),
+      // verify actual line-fragment overlap via getClientRects() instead of union bounding boxes.
+      if (a.rec.st.display === "inline" || b.rec.st.display === "inline") {
+        const rectsA = Array.from(a.rec.el.getClientRects ? a.rec.el.getClientRects() : [a.cRect]).filter(
+          (r) => r.width >= 2 && r.height >= 2
+        );
+        const rectsB = Array.from(b.rec.el.getClientRects ? b.rec.el.getClientRects() : [b.cRect]).filter(
+          (r) => r.width >= 2 && r.height >= 2
+        );
+        let maxFragArea = 0;
+        for (const ra of rectsA) {
+          for (const rb of rectsB) {
+            const fw = Math.min(ra.right, rb.right) - Math.max(ra.left, rb.left);
+            const fh = Math.min(ra.bottom, rb.bottom) - Math.max(ra.top, rb.top);
+            if (fw >= 4 && fh >= 4) {
+              maxFragArea = Math.max(maxFragArea, fw * fh);
+            }
+          }
+        }
+        if (maxFragArea <= 0) continue;
+      }
 
       // Avoid emitting redundant child collisions if parent cards already recorded an overlap
       let redundant = false;
@@ -1073,7 +1132,16 @@ _DETECT_DEFECTS_JS: str = (
     if (isHorizontalNav) {
       const items = Array.from(rec.el.querySelectorAll("a, button, [role='tab']")).filter((n) => {
         const m = metaMap.get(n);
-        return m && m.rect.width > 0 && m.rect.height > 0;
+        if (!m || m.rect.width <= 0 || m.rect.height <= 0) return false;
+        // Exclude vertically stacked items inside dropdown/popover submenus within a navbar
+        if (
+          n.closest &&
+          (n.closest("details ul, details ol, [role='menu'], [role='listbox'], .dropdown-menu, ul ul") ||
+            (m.st.position === "absolute" || m.st.position === "fixed"))
+        ) {
+          return false;
+        }
+        return true;
       });
       if (items.length >= 2) {
         const tops = items.map((n) => n.getBoundingClientRect().top);
@@ -1185,6 +1253,22 @@ _DETECT_DEFECTS_JS: str = (
       if (iw < 6 || ih < 6) continue;
 
       const isPrimaryTarget = tgt.tag === "h1" || tgt.el.hasAttribute("data-primary-cta");
+      if (isTopDockedHeader && !isPrimaryTarget && window.scrollY > 4) {
+        // Normal-flow content scrolled behind a sticky/fixed topbar is expected scroll behavior;
+        // only flag if target itself is fixed (cannot scroll clear) or was already occluded at scrollY=0.
+        let tgtFixed = false;
+        let curT = tgt.el;
+        while (curT && curT !== docEl && curT !== body) {
+          if (window.getComputedStyle(curT).position === "fixed") {
+            tgtFixed = true;
+            break;
+          }
+          curT = curT.parentElement;
+        }
+        if (!tgtFixed && tgt.rect.top + window.scrollY >= occ.rect.bottom - 2) {
+          continue;
+        }
+      }
       if (isBottomDockedBar && !isPrimaryTarget) {
         // On a scrollable page with a bottom-docked tab bar, only flag if target cannot scroll clear at maxScrollY
         if (tgt.rect.bottom - maxScrollY <= occ.rect.top + 2) {
@@ -1495,6 +1579,13 @@ _DETECT_DEFECTS_JS: str = (
         // Intentionally center-aligned unequal-height columns (e.g. hero split) have cyDrift ~ 0
         if (cyDrift >= 6 && cyDrift <= 48) {
           drift = cyDrift;
+        }
+      } else if (alignItems === "end" || alignItems === "flex-end") {
+        // Intentionally bottom-aligned unequal-height columns (e.g. 2-col section header)
+        const bottoms = row.map((c) => c.rect.bottom);
+        const botDrift = Math.max(...bottoms) - Math.min(...bottoms);
+        if (botDrift >= 6 && botDrift <= 48) {
+          drift = botDrift;
         }
       } else if (alignItems === "baseline" && hDiff >= 6) {
         // Intentionally baseline-aligned headers/subtitles

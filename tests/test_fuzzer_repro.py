@@ -28,7 +28,9 @@ from pixelcritic.fuzzer.repro import (
 from pixelcritic.fuzzer.types import (
     ActionStep,
     BugCategory,
+    EvidenceLevel,
     ExploitFinding,
+    FindingClassification,
     FuzzSummary,
     NetworkChaosProfile,
 )
@@ -57,6 +59,11 @@ def _make_finding(
     screenshot_path: str | None = None,
     source_locations: list[dict[str, object]] | None = None,
     evidence: dict[str, object] | None = None,
+    occurrence_count: int = 2,
+    evidence_level: EvidenceLevel = "observed",
+    classification: FindingClassification = "newly_discovered_state",
+    component_group: str = "",
+    sample_selectors: tuple[str, ...] = (),
 ) -> ExploitFinding:
     return ExploitFinding(
         finding_id=finding_id,
@@ -76,7 +83,11 @@ def _make_finding(
         chaos_profile=chaos_profile or NetworkChaosProfile(),
         screenshot_path=screenshot_path,
         source_locations=list(source_locations or []),
-        occurrence_count=2,
+        occurrence_count=occurrence_count,
+        evidence_level=evidence_level,
+        classification=classification,
+        component_group=component_group,
+        sample_selectors=sample_selectors,
     )
 
 
@@ -571,13 +582,13 @@ def test_live_python_repro_broken_image_and_visual_regression_fail_then_pass(
     vis_html = tmp_path / "overflow.html"
     overflow_markup = """<!doctype html>
 <html lang="en">
-<head><meta charset="utf-8"><style>body{margin:0} .wide{width:900px;height:120px;background:#111;color:#fff;}</style></head>
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>body{margin:0} .wide{width:900px;height:120px;background:#111;color:#fff;}</style></head>
 <body><main><div class="wide">Way too wide for mobile viewport</div></main></body>
 </html>
 """
     clean_markup = """<!doctype html>
 <html lang="en">
-<head><meta charset="utf-8"><style>body{margin:0} .wide{max-width:100%;height:120px;background:#111;color:#fff;}</style></head>
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>body{margin:0} .wide{max-width:100%;height:120px;background:#111;color:#fff;}</style></head>
 <body><main><div class="wide">Clean responsive block</div></main></body>
 </html>
 """
@@ -844,3 +855,651 @@ def test_html_bug_reel_embeds_external_screenshot_and_blocks_remote_image_urls(
 
     assert "data:image/png;base64," in html
     assert "https://evil.example/pixel.png" not in html
+
+
+# ---------------------------------------------------------------------------
+# 5. Discovery-vs-Export Parity & Verified Evidence Contracts (Astra P0 Checks)
+# ---------------------------------------------------------------------------
+
+
+def test_repro_target_url_env_override_and_storage_state_support(tmp_path: Path) -> None:
+    """Exported Py & TS repros must honor PIXELCRITIC_TARGET_URL and optional storage_state."""
+    app_a = tmp_path / "app_a.html"
+    app_b = tmp_path / "app_b.html"
+    app_a.write_text(
+        "<!doctype html><html><body><p>Original</p><script>throw new Error('BUG_A');</script></body></html>",
+        encoding="utf-8",
+    )
+    app_b.write_text(
+        "<!doctype html><html><body><p id='auth'></p>"
+        "<script>"
+        "const tok = localStorage.getItem('pc_auth_token') || '';"
+        "document.getElementById('auth').textContent = tok;"
+        "if (tok !== 'verified-session') { throw new Error('AUTH_MISSING'); }"
+        "</script></body></html>",
+        encoding="utf-8",
+    )
+    storage_file = tmp_path / "auth_state.json"
+    storage_file.write_text(
+        json.dumps(
+            {
+                "cookies": [],
+                "origins": [
+                    {
+                        "origin": "null",
+                        "localStorage": [{"name": "pc_auth_token", "value": "verified-session"}],
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    finding = _make_finding(
+        finding_id="PC-ENV-001",
+        category="uncaught_js_exception",
+        title="Target URL override & storage state check",
+        url=app_a.resolve().as_uri(),
+        minimal_steps=(ActionStep(kind="goto", value=app_a.resolve().as_uri()),),
+        evidence={
+            "error": "Error: BUG_A",
+            "storage_state_path": str(storage_file),
+        },
+    )
+
+    py_code = generate_python_repro(finding, app_a.resolve().as_uri())
+    ts_code = generate_typescript_repro(finding, app_a.resolve().as_uri())
+    ast.parse(py_code)
+
+    assert 'os.environ.get("PIXELCRITIC_TARGET_URL"' in py_code
+    assert "process.env.PIXELCRITIC_TARGET_URL" in ts_code
+    assert "PIXELCRITIC_STORAGE_STATE" in py_code
+    assert "PIXELCRITIC_STORAGE_STATE" in ts_code
+    assert "storage_state" in py_code
+    assert "storageState" in ts_code
+
+    # Live check: override PIXELCRITIC_TARGET_URL to app_b with an HTTP server so storage_state origin works!
+    import http.server
+    import os
+    import threading
+
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            body = app_b.read_bytes()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, _fmt: str, *_args: object) -> None:
+            return
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        http_url = f"http://127.0.0.1:{port}/"
+        http_storage = tmp_path / "http_auth_state.json"
+        http_storage.write_text(
+            json.dumps(
+                {
+                    "cookies": [],
+                    "origins": [
+                        {
+                            "origin": f"http://127.0.0.1:{port}",
+                            "localStorage": [{"name": "pc_auth_token", "value": "verified-session"}],
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        repro_py = Path(export_repros([finding], app_a.resolve().as_uri(), tmp_path / "repros_env")[0].repro_py_path or "")
+
+        env = dict(os.environ)
+        env["PIXELCRITIC_TARGET_URL"] = http_url
+        env["PIXELCRITIC_STORAGE_STATE"] = str(http_storage)
+        res = subprocess.run(
+            [sys.executable, str(repro_py)],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            env=env,
+            check=False,
+        )
+        assert res.returncode == 0, f"Override + storage_state failed:\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_dirty_data_repro_executes_real_dom_stress_not_literal_mode_string(tmp_path: Path) -> None:
+    """inject_dirty_data('long_copy'|'extreme_numbers'|'rtl_flip') must emit real DOM mutators, never literal mode names."""
+    for mode in ("long_copy", "extreme_numbers", "rtl_flip"):
+        finding = _make_finding(
+            finding_id=f"PC-DIRTY-{mode}",
+            category="visual_regression",
+            visual_category="horizontal_overflow",
+            title=f"Layout breaks under {mode}",
+            viewport="mobile",
+            url="http://127.0.0.1:4173/",
+            selector=".badge",
+            minimal_steps=(
+                ActionStep(kind="set_viewport", value="mobile", meta={"width": 390, "height": 844}),
+                ActionStep(kind="goto", value="http://127.0.0.1:4173/"),
+                ActionStep(kind="inject_dirty_data", value=mode, vector="dirty_data"),
+            ),
+        )
+        py_code = generate_python_repro(finding, "http://127.0.0.1:4173/")
+        ts_code = generate_typescript_repro(finding, "http://127.0.0.1:4173/")
+        ast.parse(py_code)
+
+        # NEVER write literal "long_copy" / "extreme_numbers" / "rtl_flip" as textContent!
+        assert "el.textContent = val" not in py_code
+        assert "el.textContent = val" not in ts_code
+        assert "Erweiterte Konfigurationsbeschreibung" in py_code
+        assert "Erweiterte Konfigurationsbeschreibung" in ts_code
+        assert "$9,999,999.99" in py_code
+        assert "$9,999,999.99" in ts_code
+        assert "rtl" in py_code and "rtl" in ts_code
+
+    # Live execution: long_copy must expand a button's text so fixed-width mobile layout overflows!
+    html_file = tmp_path / "dirty_overflow.html"
+    buggy_html = """<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>
+  body { margin: 0; font-family: sans-serif; }
+  .pill-btn { font-size: 18px; white-space: nowrap; display: inline-block; padding: 14px 20px; }
+</style></head>
+<body><main><button class="pill-btn" type="button">Save workspace billing settings</button></main></body>
+</html>
+"""
+    fixed_html = """<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>
+  body { margin: 0; font-family: sans-serif; }
+  .pill-btn { font-size: 18px; max-width: 100%; overflow-wrap: anywhere; white-space: normal; padding: 14px 20px; }
+</style></head>
+<body><main><button class="pill-btn" type="button">Save workspace billing settings</button></main></body>
+</html>
+"""
+    html_file.write_text(buggy_html, encoding="utf-8")
+    target_uri = html_file.resolve().as_uri()
+    live_finding = _make_finding(
+        finding_id="PC-DIRTY-LIVE",
+        category="visual_regression",
+        visual_category="horizontal_overflow",
+        title="Button overflows mobile viewport under long_copy",
+        viewport="mobile",
+        url=target_uri,
+        selector=".pill-btn",
+        minimal_steps=(
+            ActionStep(kind="set_viewport", value="mobile", meta={"width": 390, "height": 844}),
+            ActionStep(kind="goto", value=target_uri),
+            ActionStep(kind="inject_dirty_data", value="long_copy", vector="dirty_data"),
+        ),
+    )
+    repro_py = Path(export_repros([live_finding], target_uri, tmp_path / "repros_dirty")[0].repro_py_path or "")
+
+    r_fail = subprocess.run([sys.executable, str(repro_py)], capture_output=True, text=True, timeout=60, check=False)
+    assert r_fail.returncode != 0 and "AssertionError" in r_fail.stderr
+
+    html_file.write_text(fixed_html, encoding="utf-8")
+    r_pass = subprocess.run([sys.executable, str(repro_py)], capture_output=True, text=True, timeout=60, check=False)
+    assert r_pass.returncode == 0, r_pass.stderr
+
+
+def test_modal_unclosable_repro_asserts_visible_precondition_before_escape(tmp_path: Path) -> None:
+    """modal_unclosable Py & TS repros must assert modal visibility BEFORE Escape so tests never pass vacuously."""
+    finding = _make_finding(
+        finding_id="PC-MODAL-001",
+        category="modal_unclosable",
+        severity="critical",
+        title="Settings modal ignores Escape",
+        url="http://127.0.0.1:4173/",
+        selector="#settings-modal",
+        minimal_steps=(
+            ActionStep(kind="goto", value="http://127.0.0.1:4173/"),
+            ActionStep(kind="click", selector="#open-modal"),
+        ),
+    )
+    py_code = generate_python_repro(finding, "http://127.0.0.1:4173/")
+    ts_code = generate_typescript_repro(finding, "http://127.0.0.1:4173/")
+    ast.parse(py_code)
+
+    # Visibility assertion MUST appear strictly BEFORE pressing Escape in BOTH Python and TypeScript!
+    assert "to_be_visible" in py_code
+    assert py_code.index("to_be_visible") < py_code.index('keyboard.press("Escape")')
+    assert "toBeVisible" in ts_code
+    assert ts_code.index("toBeVisible") < ts_code.index("keyboard.press('Escape')")
+
+    # Live verification:
+    # 1) Vacuous failure test: if modal NEVER opens, exported Python repro MUST FAIL (not pass vacuously!)
+    modal_html = tmp_path / "modal.html"
+    never_opens_html = """<!doctype html>
+<html lang="en"><body>
+  <button id="open-modal" type="button">Open</button>
+  <div id="settings-modal" role="dialog" style="display:none">Modal body</div>
+</body></html>
+"""
+    unclosable_html = """<!doctype html>
+<html lang="en"><body>
+  <button id="open-modal" type="button">Open</button>
+  <div id="settings-modal" role="dialog" style="display:none">Modal body</div>
+  <script>
+    document.getElementById("open-modal").addEventListener("click", () => {
+      document.getElementById("settings-modal").style.display = "block";
+    });
+  </script>
+</body></html>
+"""
+    closable_html = """<!doctype html>
+<html lang="en"><body>
+  <button id="open-modal" type="button">Open</button>
+  <div id="settings-modal" role="dialog" style="display:none">Modal body</div>
+  <script>
+    const m = document.getElementById("settings-modal");
+    document.getElementById("open-modal").addEventListener("click", () => { m.style.display = "block"; });
+    document.addEventListener("keydown", (e) => { if (e.key === "Escape") m.style.display = "none"; });
+  </script>
+</body></html>
+"""
+    modal_uri = modal_html.resolve().as_uri()
+    live_finding = _make_finding(
+        finding_id="PC-MODAL-LIVE",
+        category="modal_unclosable",
+        severity="critical",
+        title="Settings modal ignores Escape",
+        url=modal_uri,
+        selector="#settings-modal",
+        minimal_steps=(
+            ActionStep(kind="goto", value=modal_uri),
+            ActionStep(kind="click", selector="#open-modal"),
+        ),
+    )
+    repro_py = Path(export_repros([live_finding], modal_uri, tmp_path / "repros_modal")[0].repro_py_path or "")
+
+    modal_html.write_text(never_opens_html, encoding="utf-8")
+    r_vacuous = subprocess.run([sys.executable, str(repro_py)], capture_output=True, text=True, timeout=60, check=False)
+    assert r_vacuous.returncode != 0, "Modal repro MUST fail if modal never opened!"
+    assert "AssertionError" in r_vacuous.stderr
+
+    modal_html.write_text(unclosable_html, encoding="utf-8")
+    r_unclosable = subprocess.run([sys.executable, str(repro_py)], capture_output=True, text=True, timeout=60, check=False)
+    assert r_unclosable.returncode != 0 and "AssertionError" in r_unclosable.stderr
+
+    modal_html.write_text(closable_html, encoding="utf-8")
+    r_fixed = subprocess.run([sys.executable, str(repro_py)], capture_output=True, text=True, timeout=60, check=False)
+    assert r_fixed.returncode == 0, r_fixed.stderr
+
+
+def test_select_first_last_uses_index_selection_not_literal_strings(tmp_path: Path) -> None:
+    """select with 'first'/'last' must use index selection, never literal 'first'/'last'; concrete values stay direct."""
+    finding = _make_finding(
+        finding_id="PC-SEL-001",
+        category="uncaught_js_exception",
+        title="Select strategy parity",
+        url="http://127.0.0.1:4173/",
+        minimal_steps=(
+            ActionStep(kind="goto", value="http://127.0.0.1:4173/"),
+            ActionStep(kind="select", selector="#plan", value="first", meta={"select_strategy": "first"}),
+            ActionStep(kind="select", selector="#plan", value="last", meta={"select_strategy": "last"}),
+            ActionStep(kind="select", selector="#region", value="eu-west"),
+        ),
+    )
+    py_code = generate_python_repro(finding, "http://127.0.0.1:4173/")
+    ts_code = generate_typescript_repro(finding, "http://127.0.0.1:4173/")
+    ast.parse(py_code)
+
+    assert "select_option('first'" not in py_code
+    assert 'select_option("first"' not in py_code
+    assert "select_option('last'" not in py_code
+    assert 'select_option("last"' not in py_code
+    assert "select_option(index=" in py_code
+    assert "select_option('eu-west'" in py_code
+
+    assert 'selectOption("first"' not in ts_code
+    assert 'selectOption("last"' not in ts_code
+    assert "selectOption({ index:" in ts_code
+    assert 'selectOption("eu-west"' in ts_code
+
+    # Live execution check: disabled placeholder + first/last enabled options
+    sel_html = tmp_path / "select_app.html"
+    sel_html.write_text(
+        """<!doctype html>
+<html lang="en"><body>
+  <select id="plan">
+    <option value="" disabled>Choose plan</option>
+    <option value="starter">Starter</option>
+    <option value="enterprise">Enterprise</option>
+  </select>
+  <select id="region">
+    <option value="us-east">US</option>
+    <option value="eu-west">EU</option>
+  </select>
+  <script>
+    document.getElementById("plan").addEventListener("change", (e) => {
+      if (e.target.value === "enterprise") { throw new Error("ENTERPRISE_BUG"); }
+    });
+  </script>
+</body></html>
+""",
+        encoding="utf-8",
+    )
+    sel_uri = sel_html.resolve().as_uri()
+    live_f = _make_finding(
+        finding_id="PC-SEL-LIVE",
+        category="uncaught_js_exception",
+        title="Enterprise select crash",
+        url=sel_uri,
+        evidence={"error": "Error: ENTERPRISE_BUG"},
+        minimal_steps=(
+            ActionStep(kind="goto", value=sel_uri),
+            ActionStep(kind="select", selector="#plan", value="first", meta={"select_strategy": "first"}),
+            ActionStep(kind="select", selector="#plan", value="last", meta={"select_strategy": "last"}),
+            ActionStep(kind="select", selector="#region", value="eu-west"),
+        ),
+    )
+    repro_py = Path(export_repros([live_f], sel_uri, tmp_path / "repros_sel")[0].repro_py_path or "")
+    r_fail = subprocess.run([sys.executable, str(repro_py)], capture_output=True, text=True, timeout=60, check=False)
+    assert r_fail.returncode != 0 and "ENTERPRISE_BUG" in r_fail.stderr
+
+
+def test_empty_json_chaos_parity_origin_and_plural_vs_singular(tmp_path: Path) -> None:
+    """empty_json chaos repros must enforce target_origin, X-PixelCritic-Chaos header, and [] vs {}."""
+    finding = _make_finding(
+        finding_id="PC-CHAOS-001",
+        category="uncaught_js_exception",
+        title="Empty API response crashes dashboard",
+        url="http://127.0.0.1:4173/",
+        chaos_profile=NetworkChaosProfile(kind="empty_json", url_pattern="**/*", label="empty_json"),
+        minimal_steps=(
+            ActionStep(kind="network_chaos", value="empty_json", selector="**/*", vector="chaos"),
+            ActionStep(kind="goto", value="http://127.0.0.1:4173/"),
+        ),
+        evidence={"error": "TypeError: Cannot read properties of undefined"},
+    )
+    py_code = generate_python_repro(finding, "http://127.0.0.1:4173/")
+    ts_code = generate_typescript_repro(finding, "http://127.0.0.1:4173/")
+    ast.parse(py_code)
+
+    for code in (py_code, ts_code):
+        assert "X-PixelCritic-Chaos" in code
+        assert "[]" in code and "{}" in code
+        assert "profile" in code and "coupon" in code and "settings" in code and "session" in code
+        assert "origin" in code.lower()
+
+    # Live HTTP verification of plural -> [], singular & numeric ID -> {}, header X-PixelCritic-Chaos: 1,
+    # AND cross-origin requests are NOT intercepted by chaos.
+    import http.server
+    import threading
+
+    class _CrossOriginHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            body = b'{"ok":"external"}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, _fmt: str, *_args: object) -> None:
+            return
+
+    ext_server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _CrossOriginHandler)
+    ext_port = ext_server.server_address[1]
+    ext_thread = threading.Thread(target=ext_server.serve_forever, daemon=True)
+    ext_thread.start()
+
+    page_markup = f"""<!doctype html>
+<html lang="en"><body><p id="out">loading</p>
+<script>
+  (async () => {{
+    const rItems = await fetch('/api/items');
+    const items = await rItems.json();
+    const rProfile = await fetch('/api/profile');
+    const profile = await rProfile.json();
+    const rOne = await fetch('/api/items/42');
+    const one = await rOne.json();
+    const rCoupon = await fetch('/api/coupon');
+    const coupon = await rCoupon.json();
+    const rExt = await fetch('http://127.0.0.1:{ext_port}/api/items');
+    const ext = await rExt.json();
+    const h = rItems.headers.get('X-PixelCritic-Chaos');
+    if (h !== '1') throw new Error('MISSING_CHAOS_HEADER');
+    if (!Array.isArray(items) || items.length !== 0) throw new Error('EXPECTED_EMPTY_ARRAY_FOR_PLURAL');
+    if (Array.isArray(profile) || typeof profile !== 'object') throw new Error('EXPECTED_EMPTY_OBJECT_FOR_PROFILE');
+    if (Array.isArray(one) || typeof one !== 'object') throw new Error('EXPECTED_EMPTY_OBJECT_FOR_ID');
+    if (Array.isArray(coupon) || typeof coupon !== 'object') throw new Error('EXPECTED_EMPTY_OBJECT_FOR_COUPON');
+    if (ext.ok !== 'external') throw new Error('CROSS_ORIGIN_MUST_NOT_BE_INTERCEPTED');
+    document.getElementById('out').textContent = 'verified';
+  }})();
+</script>
+</body></html>
+""".encode("utf-8")
+
+    class _ChaosHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(page_markup)))
+            self.end_headers()
+            self.wfile.write(page_markup)
+
+        def log_message(self, _fmt: str, *_args: object) -> None:
+            return
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _ChaosHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        url = f"http://127.0.0.1:{port}/"
+        live_f = _make_finding(
+            finding_id="PC-CHAOS-LIVE",
+            category="uncaught_js_exception",
+            title="Chaos shape verification",
+            url=url,
+            chaos_profile=NetworkChaosProfile(kind="empty_json", url_pattern="**/*", label="empty_json"),
+            minimal_steps=(
+                ActionStep(kind="network_chaos", value="empty_json", selector="**/*", vector="chaos"),
+                ActionStep(kind="goto", value=url),
+            ),
+        )
+        repro_py = Path(export_repros([live_f], url, tmp_path / "repros_chaos")[0].repro_py_path or "")
+        res = subprocess.run([sys.executable, str(repro_py)], capture_output=True, text=True, timeout=60, check=False)
+        assert res.returncode == 0, f"Chaos parity failed:\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
+    finally:
+        server.shutdown()
+        server.server_close()
+        ext_server.shutdown()
+        ext_server.server_close()
+
+
+def test_specific_error_signature_load_readiness_and_tab_count_16() -> None:
+    """Repros must assert specific error signatures, use load + fonts.ready + 2x RAF settle, and default to 16 Tabs."""
+    js_finding = _make_finding(
+        finding_id="PC-ERR-001",
+        category="uncaught_js_exception",
+        title="Zero quantity RangeError",
+        url="http://127.0.0.1:4173/",
+        evidence={"error": "RangeError: Invalid quantity: 0\n    at updateCart (app.js:12:5)"},
+        minimal_steps=(ActionStep(kind="goto", value="http://127.0.0.1:4173/"),),
+    )
+    py_js = generate_python_repro(js_finding, "http://127.0.0.1:4173/")
+    ts_js = generate_typescript_repro(js_finding, "http://127.0.0.1:4173/")
+    ast.parse(py_js)
+
+    assert "RangeError: Invalid quantity: 0" in py_js
+    assert "expected_sig" in py_js
+    assert "RangeError: Invalid quantity: 0" in ts_js
+    assert "expectedSig" in ts_js
+
+    # Load readiness: wait_until="load" + document.fonts.ready + 2x requestAnimationFrame
+    assert 'wait_until="load"' in py_js
+    assert "document.fonts.ready" in py_js
+    assert "requestAnimationFrame" in py_js
+    assert "waitUntil: 'load'" in ts_js
+    assert "document.fonts.ready" in ts_js
+    assert "requestAnimationFrame" in ts_js
+
+    # Console error specific signature
+    con_finding = _make_finding(
+        finding_id="PC-CON-001",
+        category="console_error",
+        title="Checkout schema validation console error",
+        url="http://127.0.0.1:4173/",
+        evidence={"text": "Invalid checkout payload schema"},
+        minimal_steps=(ActionStep(kind="goto", value="http://127.0.0.1:4173/"),),
+    )
+    py_con = generate_python_repro(con_finding, "http://127.0.0.1:4173/")
+    ts_con = generate_typescript_repro(con_finding, "http://127.0.0.1:4173/")
+    ast.parse(py_con)
+    assert "Invalid checkout payload schema" in py_con and "expected_sig" in py_con
+    assert "Invalid checkout payload schema" in ts_con and "expectedSig" in ts_con
+
+    # Keyboard tab probe default count MUST be 16 (matching discovery!)
+    a11y_finding = _make_finding(
+        finding_id="PC-A11Y-001",
+        category="keyboard_focus_trap",
+        title="Focus trapped in drawer",
+        url="http://127.0.0.1:4173/",
+        minimal_steps=(
+            ActionStep(kind="goto", value="http://127.0.0.1:4173/"),
+            ActionStep(kind="keyboard_tab_probe", vector="a11y"),
+        ),
+    )
+    py_a11y = generate_python_repro(a11y_finding, "http://127.0.0.1:4173/")
+    ts_a11y = generate_typescript_repro(a11y_finding, "http://127.0.0.1:4173/")
+    ast.parse(py_a11y)
+    assert "range(16)" in py_a11y
+    assert "range(12)" not in py_a11y
+    assert "i < 16" in ts_a11y
+    assert "i < 12" not in ts_a11y
+
+
+def test_summary_and_html_show_evidence_levels_classification_grouping_and_honest_incomplete_warning(
+    tmp_path: Path,
+) -> None:
+    """SUMMARY.md & report.html must show evidence_level, classification, grouping, and NEVER say All Clear when incomplete."""
+    f_verified = _make_finding(
+        finding_id="PC-GRP-001",
+        category="visual_regression",
+        severity="major",
+        title="Low contrast on story score labels",
+        summary="30 score nodes fall below 4.5:1 contrast.",
+        viewport="desktop",
+        url="http://127.0.0.1:4173/news",
+        selector="#score_1001",
+        visual_category="low_contrast",
+        occurrence_count=30,
+        evidence_level="regression_test_verified",
+        classification="pr_regression",
+        component_group="span.score",
+        sample_selectors=("#score_1001", "#score_1002", "#score_1003"),
+        minimal_steps=(ActionStep(kind="goto", value="http://127.0.0.1:4173/news"),),
+    )
+    f_repro = _make_finding(
+        finding_id="PC-GRP-002",
+        category="uncaught_js_exception",
+        severity="critical",
+        title="Empty API response crashes list",
+        viewport="desktop",
+        url="http://127.0.0.1:4173/news",
+        occurrence_count=1,
+        evidence_level="reproduced",
+        classification="stress_induced",
+        minimal_steps=(ActionStep(kind="goto", value="http://127.0.0.1:4173/news"),),
+    )
+    f_debt = _make_finding(
+        finding_id="PC-GRP-003",
+        category="console_error",
+        severity="minor",
+        title="Legacy analytics warning",
+        viewport="desktop",
+        url="http://127.0.0.1:4173/news",
+        occurrence_count=1,
+        evidence_level="observed",
+        classification="existing_debt",
+        minimal_steps=(ActionStep(kind="goto", value="http://127.0.0.1:4173/news"),),
+    )
+    f_new = _make_finding(
+        finding_id="PC-GRP-004",
+        category="dead_click_no_effect",
+        severity="minor",
+        title="Secondary filter button has no observable effect",
+        viewport="desktop",
+        url="http://127.0.0.1:4173/news",
+        occurrence_count=1,
+        evidence_level="observed",
+        classification="newly_discovered_state",
+        minimal_steps=(ActionStep(kind="goto", value="http://127.0.0.1:4173/news"),),
+    )
+
+    rich_summary = FuzzSummary(
+        target="http://127.0.0.1:4173/news",
+        seed=42,
+        vectors=("states", "chaos"),
+        viewports=("desktop",),
+        states_explored=5,
+        entry_points_discovered=20,
+        actions_executed=18,
+        findings=(f_verified, f_repro, f_debt, f_new),
+        duration_ms=1200.0,
+        execution_status="complete",
+        actions_failed=0,
+    )
+    written = write_fuzz_artifacts(rich_summary, tmp_path / "rich_report")
+    md = Path(written.summary_md_path or "").read_text(encoding="utf-8")
+    html = Path(written.report_html_path or "").read_text(encoding="utf-8")
+
+    for doc in (md, html):
+        assert "REGRESSION TEST VERIFIED" in doc
+        assert "REPRODUCED" in doc
+        assert "OBSERVED" in doc
+        assert "PR Regression" in doc
+        assert "Stress-Induced" in doc
+        assert "Newly Discovered" in doc
+        assert "Existing Debt" in doc
+        assert "Reproducible Browser Findings" in doc
+        assert "span.score" in doc
+        assert "#score_1001" in doc and "#score_1002" in doc and "#score_1003" in doc
+        assert "30" in doc
+        # Honest framing (no AFL or Exploited Bugs hype)
+        assert "Exploited Bugs" not in doc
+        assert "Critical Exploits" not in doc
+        assert "AFL" not in doc
+
+    assert "PixelCritic Regression Report" in html
+    assert "PixelCritic Regression Report" in md
+
+    # Incomplete Run cases: MUST NEVER say "All Clear" when budget_reached OR actions_failed > 0!
+    for label, status, failed in (
+        ("budget_reached", "budget_reached", 0),
+        ("actions_failed", "complete", 4),
+        ("error_status", "error", 2),
+    ):
+        incomplete = FuzzSummary(
+            target="http://127.0.0.1:4173/",
+            seed=42,
+            vectors=("states",),
+            viewports=("desktop",),
+            states_explored=2,
+            entry_points_discovered=10,
+            actions_executed=5,
+            findings=(),
+            duration_ms=15000.0,
+            execution_status=status,  # type: ignore[arg-type]
+            actions_failed=failed,
+        )
+        inc_written = write_fuzz_artifacts(incomplete, tmp_path / f"incomplete_{label}")
+        inc_md = Path(inc_written.summary_md_path or "").read_text(encoding="utf-8")
+        inc_html = Path(inc_written.report_html_path or "").read_text(encoding="utf-8")
+
+        for doc in (inc_md, inc_html):
+            assert "All Clear" not in doc, f"Must NEVER say 'All Clear' for {label}"
+            assert "Incomplete Run" in doc, f"Missing 'Incomplete Run' warning for {label}"
+            assert "coverage incomplete" in doc.lower()

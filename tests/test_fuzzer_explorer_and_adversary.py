@@ -17,19 +17,27 @@ import pytest
 from playwright.sync_api import Browser, Page, sync_playwright
 
 from pixelcritic.fuzzer.adversary import (
+    DIRTY_DATA_JS_SNIPPET,
+    LONG_COPY_SUFFIX,
+    SINGULAR_API_SEGMENTS,
     TYPED_INPUT_CORPUS,
     apply_dirty_data_stress,
     build_env_stress_steps,
     clear_network_chaos,
     generate_input_steps,
     install_network_chaos,
+    is_singular_endpoint,
     revert_dirty_data_stress,
     run_keyboard_a11y_probe,
 )
 from pixelcritic.fuzzer.explorer import (
+    clear_mutation_guard,
     compute_state_hash,
     discover_entry_points,
     execute_action_step,
+    install_mutation_guard,
+    is_localhost_url,
+    resolve_select_options,
 )
 from pixelcritic.fuzzer.types import ActionStep, EntryPoint, NetworkChaosProfile
 
@@ -62,8 +70,34 @@ def page(browser: Browser) -> Iterator[Page]:
 class _ChaosTestHandler(http.server.BaseHTTPRequestHandler):
     """Hermetic local 127.0.0.1 HTTP server for network chaos and origin tests."""
 
+    mutations_received: list[tuple[str, str]] = []
+
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
         return
+
+    def _handle_mutation(self, method: str) -> None:
+        length = int(self.headers.get("Content-Length", "0") or "0")
+        if length > 0:
+            self.rfile.read(length)
+        type(self).mutations_received.append((method, self.path))
+        body = json.dumps({"ok": True, "method": method, "path": self.path}).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_POST(self) -> None:  # noqa: N802
+        self._handle_mutation("POST")
+
+    def do_PUT(self) -> None:  # noqa: N802
+        self._handle_mutation("PUT")
+
+    def do_PATCH(self) -> None:  # noqa: N802
+        self._handle_mutation("PATCH")
+
+    def do_DELETE(self) -> None:  # noqa: N802
+        self._handle_mutation("DELETE")
 
     def do_GET(self) -> None:  # noqa: N802
         path = self.path.split("?", 1)[0]
@@ -173,13 +207,13 @@ def test_compute_state_hash_ignores_volatile_clocks_uuids_and_query_values(
 </body>
 </html>"""
 
-    page.goto(f"{local_server_url}/?cursor=aaa&page=1")
+    page.goto(f"{local_server_url}/?cursor=550e8400-e29b-41d4-a716-446655440000&page=1")
     page.set_content(
         _render_with_volatile(
             "10:15:01",
             "2026-12-15T10:15:01Z",
             "550e8400-e29b-41d4-a716-446655440000",
-            42,
+            14820,
         )
     )
     h1 = compute_state_hash(page)
@@ -187,7 +221,7 @@ def test_compute_state_hash_ignores_volatile_clocks_uuids_and_query_values(
     assert h1 == h1_repeat
     assert len(h1) >= 16
 
-    # Mutate dynamic clock, timestamp, UUID, and numeric counter in-place
+    # Mutate dynamic clock, timestamp, UUID, and large volatile counter in-place
     page.set_content(
         _render_with_volatile(
             "23:59:59",
@@ -197,7 +231,7 @@ def test_compute_state_hash_ignores_volatile_clocks_uuids_and_query_values(
         )
     )
     h2 = compute_state_hash(page)
-    assert h1 == h2, "Volatile clock/timestamp/UUID/number drift must NOT alter state hash"
+    assert h1 == h2, "Volatile clock/timestamp/UUID/large-number drift must NOT alter state hash"
 
     # Opening a dialog MUST change the state hash
     page.evaluate("document.getElementById('modal').showModal()")
@@ -210,14 +244,24 @@ def test_compute_state_hash_ignores_volatile_clocks_uuids_and_query_values(
 
 
 def test_compute_state_hash_query_keys_vs_values(page: Page, local_server_url: str) -> None:
-    page.goto(f"{local_server_url}/?cursor=abc123&sort=asc")
+    # Same query params in different order with different UUID values hash equally
+    page.goto(f"{local_server_url}/?req=550e8400-e29b-41d4-a716-446655440000&sort=asc&page=1")
     h_a = compute_state_hash(page)
 
-    page.goto(f"{local_server_url}/?sort=desc&cursor=xyz999")
+    page.goto(f"{local_server_url}/?page=1&sort=asc&req=11111111-2222-3333-4444-555555555555")
     h_b = compute_state_hash(page)
-    assert h_a == h_b, "Same query keys with different volatile values/order must hash equally"
+    assert h_a == h_b, "Same query params with reordered keys or UUID value drift must hash equally"
 
-    page.goto(f"{local_server_url}/?cursor=abc123&sort=asc&filter=open")
+    # Non-UUID semantic query values (sort/page) distinguish states
+    page.goto(f"{local_server_url}/?page=2&sort=asc&req=550e8400-e29b-41d4-a716-446655440000")
+    h_page2 = compute_state_hash(page)
+    assert h_page2 != h_a, "Different pagination query value must produce a different state hash"
+
+    page.goto(f"{local_server_url}/?page=1&sort=desc&req=550e8400-e29b-41d4-a716-446655440000")
+    h_desc = compute_state_hash(page)
+    assert h_desc != h_a, "Different sort query value must produce a different state hash"
+
+    page.goto(f"{local_server_url}/?page=1&sort=asc&filter=open")
     h_c = compute_state_hash(page)
     assert h_c != h_a, "Adding a new query key must produce a different state hash"
 
@@ -1161,4 +1205,487 @@ def test_generate_input_steps_standalone_and_destructive_form_filtering() -> Non
     assert all(s.selector != "#reason-in" for s in steps)
     assert all(s.selector != "#delete-account-form" for s in steps)
     assert generate_input_steps(eps, seed=7, max_inputs_per_field=0) == []
+
+
+# ---------------------------------------------------------------------------
+# 11. Astra P0 Safety Boundary, SPA Interaction & Export Parity Checks
+# ---------------------------------------------------------------------------
+
+
+def test_is_localhost_url_and_mutation_guard_blocks_http_mutations(
+    page: Page,
+    local_server_url: str,
+) -> None:
+    assert is_localhost_url("http://localhost:3000/app") is True
+    assert is_localhost_url("http://127.0.0.1:8080/dashboard") is True
+    assert is_localhost_url("http://[::1]:5173/") is True
+    assert is_localhost_url("file:///tmp/demo.html") is True
+    assert is_localhost_url("https://staging.example.com/app") is False
+    assert is_localhost_url("https://localhost.evil.example/app") is False
+    assert is_localhost_url("") is False
+
+    _ChaosTestHandler.mutations_received.clear()
+    page.goto(f"{local_server_url}/")
+
+    guard = install_mutation_guard(
+        page,
+        target_origin=local_server_url,
+        allow_mutations=False,
+    )
+    assert guard["installed"] is True
+    assert guard["stats"]["blocked"] == 0
+
+    # Safe GET request passes through normally
+    get_res = page.evaluate(
+        "async () => { const r = await fetch('/api/items'); return { status: r.status, body: await r.json() }; }"
+    )
+    assert get_res["status"] == 200
+    assert len(get_res["body"]) == 2
+    assert guard["stats"]["blocked"] == 0
+
+    # Mutating HTTP methods (POST, PUT, PATCH, DELETE) are intercepted with 403 + safe-mode header
+    for expected_count, method in enumerate(("POST", "PUT", "PATCH", "DELETE"), start=1):
+        res = page.evaluate(
+            """async (m) => {
+              const r = await fetch('/api/mutate', { method: m, body: JSON.stringify({ x: 1 }) });
+              return {
+                status: r.status,
+                blockedHeader: r.headers.get('X-PixelCritic-SafeMode-Blocked'),
+                body: await r.json(),
+              };
+            }""",
+            method,
+        )
+        assert res["status"] == 403
+        assert res["blockedHeader"] == "1"
+        assert res["body"] == {"blocked_by": "pixelcritic_safe_mode"}
+        assert guard["stats"]["blocked"] == expected_count
+
+    # Zero mutating requests reached the backend server
+    assert _ChaosTestHandler.mutations_received == []
+
+    # block_http_mutations=False explicitly permits local form/API mutations
+    local_guard = install_mutation_guard(
+        page,
+        target_origin=local_server_url,
+        allow_mutations=False,
+        block_http_mutations=False,
+    )
+    assert local_guard["installed"] is False
+    post_local = page.evaluate(
+        "async () => { const r = await fetch('/api/local-ok', { method: 'POST' }); return r.status; }"
+    )
+    assert post_local == 200
+    assert len(_ChaosTestHandler.mutations_received) == 1
+
+    # Re-install strict guard then clear_mutation_guard restores live mutations
+    install_mutation_guard(page, target_origin=local_server_url, allow_mutations=False)
+    clear_mutation_guard(page)
+    post_after_clear = page.evaluate(
+        "async () => { const r = await fetch('/api/cleared-ok', { method: 'DELETE' }); return r.status; }"
+    )
+    assert post_after_clear == 200
+    assert len(_ChaosTestHandler.mutations_received) == 2
+
+    # allow_mutations=True does not install blocking route
+    open_guard = install_mutation_guard(page, target_origin=local_server_url, allow_mutations=True)
+    assert open_guard["installed"] is False
+
+
+def test_discover_entry_points_propagates_destructive_form_to_children(page: Page) -> None:
+    page.set_content(
+        """<!doctype html>
+<html>
+<body>
+  <form id="delete-account-form">
+    <legend>Delete Account</legend>
+    <input id="confirm-reason" name="reason" type="text" />
+    <textarea id="confirm-notes" name="notes"></textarea>
+    <select id="confirm-cat" name="cat">
+      <option value="other">Other</option>
+    </select>
+    <button id="confirm-go" type="submit">Continue</button>
+  </form>
+
+  <form id="action-destroy-form" action="/account/destroy">
+    <input id="action-child" name="token" type="text" />
+    <button id="action-submit" type="submit">Proceed</button>
+  </form>
+
+  <form id="safe-profile-form">
+    <input id="profile-name" name="displayName" type="text" />
+    <button id="profile-save" type="submit">Save</button>
+  </form>
+</body>
+</html>"""
+    )
+
+    eps = discover_entry_points(page, safe_mode=True, allow_mutations=False)
+    by_sel = {ep.selector: ep for ep in eps}
+
+    for sel in (
+        "#delete-account-form",
+        "#confirm-reason",
+        "#confirm-notes",
+        "#confirm-cat",
+        "#confirm-go",
+        "#action-destroy-form",
+        "#action-child",
+        "#action-submit",
+    ):
+        assert sel in by_sel, f"Expected {sel} to be discovered"
+        assert by_sel[sel].is_destructive is True, f"Expected destructive form propagation onto {sel}"
+        assert by_sel[sel].destructive_reason != ""
+
+    for safe_sel in ("#safe-profile-form", "#profile-name", "#profile-save"):
+        assert safe_sel in by_sel
+        assert by_sel[safe_sel].is_destructive is False
+
+    # Simulate runner.py filtering out destructive entries BEFORE calling generate_input_steps
+    safe_entries = [ep for ep in eps if not ep.is_destructive]
+    steps = generate_input_steps(safe_entries, seed=42, max_inputs_per_field=3)
+    touched_selectors = {s.selector for s in steps}
+    assert "#confirm-reason" not in touched_selectors
+    assert "#confirm-notes" not in touched_selectors
+    assert "#confirm-cat" not in touched_selectors
+    assert "#confirm-go" not in touched_selectors
+    assert "#action-child" not in touched_selectors
+    assert "#delete-account-form" not in touched_selectors
+    assert "#action-destroy-form" not in touched_selectors
+    assert "#profile-name" in touched_selectors
+
+
+def test_checkbox_and_radio_discovery_toggle_and_input_steps(page: Page) -> None:
+    page.set_content(
+        """<!doctype html>
+<html>
+<body>
+  <form id="prefs-form">
+    <label for="opt-news">Newsletter</label>
+    <input id="opt-news" name="news" type="checkbox" />
+    <fieldset>
+      <legend>Billing</legend>
+      <label><input type="radio" name="billing" value="monthly" checked /> Monthly</label>
+      <label><input type="radio" name="billing" value="annual" /> Annual</label>
+    </fieldset>
+    <div id="custom-cb" role="checkbox" aria-checked="false" tabindex="0">Custom Toggle</div>
+  </form>
+  <script>
+    const cb = document.getElementById('custom-cb');
+    cb.addEventListener('click', () => {
+      const next = cb.getAttribute('aria-checked') !== 'true';
+      cb.setAttribute('aria-checked', String(next));
+    });
+  </script>
+</body>
+</html>"""
+    )
+
+    eps = discover_entry_points(page)
+    by_sel = {ep.selector: ep for ep in eps}
+
+    assert "#opt-news" in by_sel
+    assert by_sel["#opt-news"].role == "checkbox"
+    assert by_sel["#opt-news"].input_type == "checkbox"
+
+    radios = [ep for ep in eps if ep.role == "radio"]
+    assert len(radios) == 2
+    annual_radio = next(ep for ep in radios if "annual" in ep.selector or "Annual" in ep.label)
+    assert annual_radio.input_type == "radio"
+
+    assert "#custom-cb" in by_sel
+    assert by_sel["#custom-cb"].role == "checkbox"
+
+    # Toggle checkbox on and off cleanly via execute_action_step
+    r1 = execute_action_step(page, ActionStep(kind="click", selector="#opt-news"))
+    assert r1["ok"] is True
+    assert r1["aria_changed"] is True
+    assert page.evaluate("document.getElementById('opt-news').checked") is True
+
+    r2 = execute_action_step(page, ActionStep(kind="click", selector="#opt-news"))
+    assert r2["ok"] is True
+    assert r2["aria_changed"] is True
+    assert page.evaluate("document.getElementById('opt-news').checked") is False
+
+    # Select unchecked radio option cleanly
+    r_rad = execute_action_step(page, ActionStep(kind="click", selector=annual_radio.selector))
+    assert r_rad["ok"] is True
+    assert r_rad["aria_changed"] is True
+    assert page.evaluate("document.querySelector('input[name=\"billing\"][value=\"annual\"]').checked") is True
+
+    # Toggle custom ARIA checkbox cleanly
+    r_custom = execute_action_step(page, ActionStep(kind="click", selector="#custom-cb"))
+    assert r_custom["ok"] is True
+    assert r_custom["aria_changed"] is True
+    assert page.evaluate("document.getElementById('custom-cb').getAttribute('aria-checked')") == "true"
+
+    # generate_input_steps exercises safe checkboxes and radio buttons
+    steps = generate_input_steps(eps, seed=42, max_inputs_per_field=2)
+    assert any(s.kind == "click" and s.selector == "#opt-news" for s in steps)
+    assert any(s.kind == "click" and s.selector == annual_radio.selector for s in steps)
+
+
+def test_standalone_input_pairs_enter_and_submits_spa_todo(page: Page) -> None:
+    page.set_content(
+        """<!doctype html>
+<html>
+<body>
+  <main>
+    <h1>todos</h1>
+    <input id="new-todo" class="new-todo" type="text" placeholder="What needs to be done?" />
+    <ul id="todo-list"></ul>
+    <footer class="footer"><span class="todo-count">0 items left</span></footer>
+  </main>
+  <script>
+    const inp = document.getElementById('new-todo');
+    const list = document.getElementById('todo-list');
+    const count = document.querySelector('.todo-count');
+    inp.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' && inp.value.trim()) {
+        const li = document.createElement('li');
+        li.textContent = inp.value.trim();
+        list.appendChild(li);
+        inp.value = '';
+        const n = list.children.length;
+        count.textContent = n === 1 ? '1 item left' : `${n} items left`;
+      }
+    });
+  </script>
+</body>
+</html>"""
+    )
+
+    eps = discover_entry_points(page)
+    todo_ep = next(ep for ep in eps if ep.selector == "#new-todo")
+    assert todo_ep.form_selector == ""
+
+    steps = generate_input_steps(eps, seed=42, max_inputs_per_field=3)
+    fill_indices = [i for i, s in enumerate(steps) if s.kind == "fill" and s.selector == "#new-todo"]
+    assert len(fill_indices) == 3
+    for idx in fill_indices:
+        assert idx + 1 < len(steps)
+        paired = steps[idx + 1]
+        assert paired.kind == "press"
+        assert paired.selector == "#new-todo"
+        assert paired.value == "Enter"
+
+    # Execute a non-empty fill + Enter pair live and verify the SPA creates a todo item
+    non_empty_idx = next(i for i in fill_indices if steps[i].value.strip())
+    res_fill = execute_action_step(page, steps[non_empty_idx])
+    res_enter = execute_action_step(page, steps[non_empty_idx + 1])
+    assert res_fill["ok"] is True
+    assert res_enter["ok"] is True
+    assert page.evaluate("document.querySelectorAll('#todo-list li').length") == 1
+    assert page.evaluate("document.querySelector('.todo-count').textContent") == "1 item left"
+
+
+def test_resolve_select_options_and_concrete_select_values(page: Page) -> None:
+    page.set_content(
+        """<!doctype html>
+<html>
+<body>
+  <form id="plan-form">
+    <select id="tier-sel" name="tier">
+      <option value="placeholder" disabled>Choose a plan</option>
+      <option value="starter">Starter</option>
+      <option value="pro">Pro</option>
+      <optgroup label="Legacy" disabled>
+        <option value="legacy">Legacy</option>
+      </optgroup>
+      <option value="enterprise">Enterprise</option>
+    </select>
+  </form>
+</body>
+</html>"""
+    )
+
+    opts = resolve_select_options(page, "#tier-sel")
+    assert opts == ["starter", "pro", "enterprise"]
+
+    first_res = execute_action_step(
+        page,
+        ActionStep(kind="select", selector="#tier-sel", value="first", meta={"select_strategy": "first"}),
+    )
+    assert first_res["ok"] is True
+    assert first_res["resolved_value"] == "starter"
+    assert page.evaluate("document.getElementById('tier-sel').value") == "starter"
+
+    last_res = execute_action_step(
+        page,
+        ActionStep(kind="select", selector="#tier-sel", value="last", meta={"select_strategy": "last"}),
+    )
+    assert last_res["ok"] is True
+    assert last_res["resolved_value"] == "enterprise"
+    assert page.evaluate("document.getElementById('tier-sel').value") == "enterprise"
+
+    # Concrete option values populated in generate_input_steps when provided (never literal "first"/"last")
+    eps = discover_entry_points(page)
+    steps = generate_input_steps(
+        eps,
+        seed=42,
+        max_inputs_per_field=4,
+        select_options_by_selector={"#tier-sel": opts},
+    )
+    sel_steps = [s for s in steps if s.kind == "select" and s.selector == "#tier-sel"]
+    assert [s.value for s in sel_steps] == ["starter", "enterprise"]
+
+
+def test_compute_state_hash_distinguishes_counters_and_doc_order_while_ignoring_clock(page: Page) -> None:
+    def _todo_html(clock: str, counter_text: str, buttons_order: tuple[str, str]) -> str:
+        return f"""<!doctype html>
+<html>
+<head><title>Todo App {clock}</title></head>
+<body>
+  <header><span id="clock">{clock}</span></header>
+  <main>
+    <h1>Todos</h1>
+    <span class="todo-count">{counter_text}</span>
+    <button id="{buttons_order[0]}">{buttons_order[0]}</button>
+    <button id="{buttons_order[1]}">{buttons_order[1]}</button>
+  </main>
+</body>
+</html>"""
+
+    page.set_content(_todo_html("12:34:56", "1 item left", ("alpha", "beta")))
+    h_1_a = compute_state_hash(page)
+
+    # Live clock tick MUST NOT change state hash
+    page.set_content(_todo_html("23:59:59", "1 item left", ("alpha", "beta")))
+    h_1_b = compute_state_hash(page)
+    assert h_1_a == h_1_b, "Live clock drift must NOT alter state hash"
+
+    # Small numeric counter change ("1 item left" -> "2 items left") MUST change state hash
+    page.set_content(_todo_html("12:34:56", "2 items left", ("alpha", "beta")))
+    h_2 = compute_state_hash(page)
+    assert h_2 != h_1_a, "Small counter change '1 item left' vs '2 items left' MUST change state hash"
+
+    # Reordering visible controls MUST change state hash (document order preserved)
+    page.set_content(_todo_html("12:34:56", "1 item left", ("beta", "alpha")))
+    h_reordered = compute_state_hash(page)
+    assert h_reordered != h_1_a, "Changing document order of visible controls MUST change state hash"
+
+
+def test_keyboard_a11y_probe_multi_element_cycle_and_live_close_button_verification(page: Page) -> None:
+    # 1. 3-element focus trap cycle while other focusables exist outside a modal
+    page.set_content(
+        """<!doctype html>
+<html>
+<body>
+  <button id="t1">T1</button>
+  <button id="t2">T2</button>
+  <button id="t3">T3</button>
+  <button id="unreachable-a">Unreachable A</button>
+  <button id="unreachable-b">Unreachable B</button>
+  <script>
+    (() => {
+      const nodes = ['t1', 't2', 't3'].map((id) => document.getElementById(id));
+      nodes.forEach((el, idx) => {
+        el.addEventListener('keydown', (e) => {
+          if (e.key === 'Tab') {
+            e.preventDefault();
+            nodes[(idx + 1) % nodes.length].focus();
+          }
+        });
+      });
+    })();
+  </script>
+</body>
+</html>"""
+    )
+    res3 = run_keyboard_a11y_probe(page, max_tabs=16)
+    assert res3["focus_trap_detected"] is True
+    assert len(res3["trap_elements"]) == 3
+
+    # 2. 4-element focus trap cycle while other focusables exist
+    page.set_content(
+        """<!doctype html>
+<html>
+<body>
+  <button id="f1">F1</button>
+  <button id="f2">F2</button>
+  <button id="f3">F3</button>
+  <button id="f4">F4</button>
+  <button id="unreachable-x">Unreachable X</button>
+  <button id="unreachable-y">Unreachable Y</button>
+  <script>
+    (() => {
+      const nodes = ['f1', 'f2', 'f3', 'f4'].map((id) => document.getElementById(id));
+      nodes.forEach((el, idx) => {
+        el.addEventListener('keydown', (e) => {
+          if (e.key === 'Tab') {
+            e.preventDefault();
+            nodes[(idx + 1) % nodes.length].focus();
+          }
+        });
+      });
+    })();
+  </script>
+</body>
+</html>"""
+    )
+    res4 = run_keyboard_a11y_probe(page, max_tabs=18)
+    assert res4["focus_trap_detected"] is True
+    assert len(res4["trap_elements"]) == 4
+
+    # 3. Modal ignores Escape AND has a visible but BROKEN Close button (no focus trap) -> modal_unclosable=True!
+    page.set_content(
+        """<!doctype html>
+<html>
+<body>
+  <main><button id="bg-btn">Background</button></main>
+  <div id="broken-modal" role="dialog" aria-modal="true" style="position:fixed;inset:40px;background:#fff;">
+    <h2>Notice</h2>
+    <button id="fake-close" type="button">Close</button>
+  </div>
+</body>
+</html>"""
+    )
+    broken_res = run_keyboard_a11y_probe(page, max_tabs=6)
+    assert broken_res["open_modals_before"] == 1
+    assert broken_res["modal_closed_on_escape"] is False
+    assert broken_res["modal_has_visible_close"] is True
+    assert broken_res["close_button_attempted"] is True
+    assert broken_res["modal_closed_on_close_button"] is False
+    assert broken_res["modal_unclosable"] is True
+
+    # 4. Modal ignores Escape, HAS a visible WORKING Close button -> verified dismissible (modal_unclosable=False!)
+    page.set_content(
+        """<!doctype html>
+<html>
+<body>
+  <main><button id="bg-btn">Background</button></main>
+  <div id="working-modal" role="dialog" aria-modal="true" style="position:fixed;inset:40px;background:#fff;">
+    <h2>Notice</h2>
+    <button id="real-close" type="button">Close</button>
+  </div>
+  <script>
+    document.getElementById('real-close').addEventListener('click', () => {
+      document.getElementById('working-modal').style.display = 'none';
+    });
+  </script>
+</body>
+</html>"""
+    )
+    working_res = run_keyboard_a11y_probe(page, max_tabs=6)
+    assert working_res["open_modals_before"] == 1
+    assert working_res["modal_closed_on_escape"] is False
+    assert working_res["modal_has_visible_close"] is True
+    assert working_res["close_button_attempted"] is True
+    assert working_res["modal_closed_on_close_button"] is True
+    assert working_res["modal_unclosable"] is False
+
+
+def test_canonical_chaos_and_dirty_data_exports(page: Page) -> None:
+    assert "profile" in SINGULAR_API_SEGMENTS
+    assert is_singular_endpoint("/api/items") is False
+    assert is_singular_endpoint("/api/v2/orders") is False
+    assert is_singular_endpoint("/api/profile") is True
+    assert is_singular_endpoint("/api/users/42") is True
+    assert is_singular_endpoint("/api/items/550e8400-e29b-41d4-a716-446655440000") is True
+
+    page.set_content("<!doctype html><html><body><h1 id='h'>Settings</h1></body></html>")
+    res = page.evaluate(DIRTY_DATA_JS_SNIPPET, {"mode": "long_copy", "suffix": LONG_COPY_SUFFIX})
+    assert res["mutated_count"] >= 1
+    assert LONG_COPY_SUFFIX in page.evaluate("document.getElementById('h').textContent")
+
 

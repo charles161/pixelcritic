@@ -1,19 +1,20 @@
-# PixelCritic (Public Beta)
+# PixelCritic (v2.2 Beta)
 
-**Catch visual UI regressions and stateful edge-case bugs before you merge.**  
-Local Playwright audits, an **autonomous deterministic UI fuzzer (`pixelcritic fuzz`)**, browser-tested CSS suggestions, baseline-aware CI, and a zero-dependency MCP server for coding agents. **No GPU required.**
+**Turn browser failures into reproducible Playwright tests.**  
+Local Playwright visual & behavioral QA (`pixelcritic audit` + `pixelcritic fuzz`), multi-step stateful UI exploration with strict read-only safety defaults, baseline-aware CI, reviewed CSS repair suggestions, and a zero-dependency MCP server for coding agents. **No GPU required.**
 
-- **Autonomous UI Fuzzer & Bug-Exploit Engine (`pixelcritic fuzz <url>`):** Stack-agnostic (React, Next.js, Vue, Svelte, Shadow DOM, plain HTML) seeded deterministic crawler (`--seed 42`) that discovers interactive entry points, attacks them with 5 adversarial vectors (typed input boundaries, dirty-data/RTL stress, viewports/dark-mode/sticky-scroll, API/network chaos `[]`/`500`, and keyboard focus-trap probes), minimizes traces via delta-debugging, and exports **runnable Python + TypeScript Playwright repro tests** plus an offline HTML visual bug reel (`report.html`).
+- **Stateful Browser Fuzzer & Repro Generator (`pixelcritic fuzz <url>`):** Seeded multi-step BFS crawler (`--seed 42`, `--max-depth 3`, `--storage-state auth.json`) across modern web apps (React, Next.js, Vue, Svelte, Shadow DOM, plain HTML) with **safe read-only defaults** (blocks same-origin `POST`/`PUT`/`PATCH`/`DELETE` mutations and refuses unattended mutating mode on non-localhost hosts without `--allow-external-host`). Stresses interactive states, typed input boundaries, dirty-data/RTL layout, viewports/dark-mode/200% zoom, API/network chaos (`[]`/`500`), and keyboard focus traps; collapses noisy dynamic-ID alerts into component families; verifies traces in a fresh Chromium context (`observed` vs `reproduced`); and exports standalone runnable **Python + TypeScript Playwright regression tests** plus an offline HTML report (`report.html`).
 - **Deterministic-first Visual Audit (`~106 ms` p50 on CPU benchmarks, `0 MB` weights):** Real Playwright Chromium geometry, alpha-composited WCAG contrast, floating-overlay occlusion, missing-asset detection, sibling-aware surgical CSS repair suggestions (plain CSS by default, escalating to `!important` only when inline styles block cascade, with byte-for-byte verified diffs and media-scoped multi-viewport output), collateral CTA-shrink guards, baseline-aware PR regression diffing (`--baseline`), and candidate source-file locations (`--repo`).
 - **Optional 4B VLM escalation (`--backend openai|ollama|hf`):** Local `llama.cpp` GGUF (`PixelCritic-4B`, `Q8_0` / `Q4_K_M`) filtered by live-DOM grounding (`grounding.py`) so hallucinated selectors, non-existent tags, and bogus CSS patches for 404 assets are rejected before verification.
 
-## Autonomous UI Fuzzing (`pixelcritic fuzz`) — Multi-Stack Exploit Proof
+## Stateful Browser Fuzzing (`pixelcritic fuzz`) — Real-World Open-Source Verification
 
-Point `pixelcritic fuzz` at **any app in any stack** with zero test files written:
+Point `pixelcritic fuzz` at a local dev/staging URL (or pass `--storage-state auth.json` for authenticated flows) with zero test files written:
 
 ```bash
 pixelcritic fuzz http://localhost:3000 \
   --seed 42 \
+  --max-depth 3 \
   --viewports desktop,mobile \
   --vectors all \
   --out ./fuzz_report \
@@ -21,12 +22,29 @@ pixelcritic fuzz http://localhost:3000 \
   --fail-on critical
 ```
 
-Verified on our 5-app multi-stack adversarial testbed (`scripts/fuzz_benchmark.py`, `seed=42`):
-- **4 / 4 buggy apps exploited** (SPA dashboard dark-mode contrast + API `500` crash + scrolled modal occlusion; E-Commerce negative-qty `RangeError` + long-string overflow + dead button; Search XSS `innerHTML` reflection + empty-`[]` crash; open Shadow DOM unclosable modal + keyboard focus trap + mobile overflow).
-- **0 false positives** across `84` adversarial actions & `12` states on our clean accessible reference app.
-- **100% deterministic (`Run 1 == Run 2`):** identical SHA-1 exploit fingerprints (`7/7`) on repeated `seed=42` runs, exporting runnable `test_repro_*.py` and `repro_*.spec.ts` Playwright tests.
+### Real-World Open-Source Audit Proof (Independent Agentic Verification)
 
-![PixelCritic Fuzz Multi-Stack Exploit Proof](docs/assets/example_fuzz_proof_sheet.png)
+We ran `pixelcritic fuzz` (v2.2, `seed=42`, `desktop` + `mobile`, `35s` budget) on **4 popular open-source GitHub repositories**, executed the auto-generated standalone Python Playwright repro scripts live via `subprocess`, and then **independently reproduced every top finding in a clean browser** (inspecting before/after screenshots and real upstream `file:line` source):
+
+| Open-Source Target | Stack | Live Repro Pass Rate | Verified Real Bugs Found (Visually + Source Confirmed) |
+| :--- | :--- | :---: | :--- |
+| **`swagger-api/swagger-ui`** (`v5.36.0`) | React + SCSS | **`5 / 5`** (`100%`) | Official `dist/index.html` omits `<meta name="viewport">` (`980px` mobile fallback, `0.398x` shrink); `POST` (`2.03:1`), `GET` (`2.31:1`), and Authorize modal `select all` (`3.30:1`) WCAG AA contrast failures (`src/style/_variables.scss:48-49`, `oauth2.jsx:237`) |
+| **`tastejs/todomvc`** (`React 19.2.5`) | React 19 SPA | **`5 / 5`** (`100%`) | Depth-2 BFS creates a todo to unlock hidden footer/item states: `All`/`Active`/`Completed` mobile filter targets `25px` tall (`footer.jsx:18-28`), hover `×` destroy button collides over long todo text (`item.jsx:43-51`), plus `200%` zoom & RTL overflow edge cases |
+| **`StartBootstrap/sb-admin-2`** | Bootstrap + jQuery | **`5 / 5`** (`100%`) | Broken remote avatar image in Messages dropdown, `1.94:1` pale sidebar header (`#b7b9cc` on `#fff`, `scss/navs/_sidebar.scss:65`), `3.56:1` DataTable labels, and `31px` mobile table inputs |
+| **`picocss/examples`** (`v2-html`) | Semantic HTML + CSS | **`4 / 4`** (`100%`) | `36px` mobile dropdown theme items (`Auto`/`Light`/`Dark`, `0px` vertical gap, `v2-html/index.html:30-32`) and `24px` mobile checkbox/radio/switch targets (`0` false positives after v2.2 hardening) |
+| **Live Noise Check: `news.ycombinator.com`** | Production read-only | `safe_mode=True` (`0` HTTP mutations) | Component-family grouping collapsed `125` noisy dynamic-ID alerts (`#score_*`, `tr#*`) into **`1`** grouped family (`td > span.titleline > span.sitebit`, `4` occurrences, verified reproduced) |
+
+> **Honest Scope & Precision Notes:** Real-world testing exposed several subtle browser-oracle false positives (Chromium 131+ closed `<details>` `content-visibility: hidden` phantom geometry, sticky topbar scroll occlusion, `.sr-only` `1x1` spans, wrapped `display: inline` bounding-box overlap, open dropdown/flyout popovers, and missing `is_mobile`/`reduced_motion` parity in exported repros). Every one of those fixes is now shipped and locked with regression tests in `tests/test_v22_real_world_fp_regressions.py`. On complex single-page apps, generated tests still benefit from a human quick-check before merging into CI.
+
+![PixelCritic Real-World Open-Source Audit Proof](docs/assets/example_oss_real_world_proof.png)
+
+### Controlled 5-App Multi-Stack Benchmark (`scripts/fuzz_benchmark.py --strict`, `seed=42`)
+
+- **4 / 4 buggy apps reproduced** across SPA Dashboard, E-Commerce Checkout, Search/XSS, and open Shadow DOM (`46` grouped findings).
+- **0 false positives** across all 6 vectors and 3 viewports (`desktop`, `mobile`, `se`) on the clean accessible reference app (`/clean`).
+- **Deterministic repeated runs (`Run 1 == Run 2`):** identical SHA-1 finding fingerprints on repeated `seed=42` runs with runnable `test_repro_*.py` and `repro_*.spec.ts` exports.
+
+![PixelCritic Fuzz Multi-Stack Benchmark Proof](docs/assets/example_fuzz_proof_sheet.png)
 
 ## Live Before / After Examples (CPU, Reviewed Plain CSS Suggestions)
 

@@ -375,13 +375,17 @@ def _cmd_fuzz(args: argparse.Namespace) -> int:
         vectors=vec_list,
         max_states=int(args.max_states),
         max_actions=int(args.max_actions),
+        max_depth=int(args.max_depth),
         max_inputs_per_field=int(args.max_inputs_per_field),
         time_budget_s=float(args.time_budget),
         timeout_ms=int(args.timeout_ms),
         safe_mode=not bool(args.allow_mutations),
         allow_mutations=bool(args.allow_mutations),
+        allow_external_host=bool(args.allow_external_host),
         allow_network=bool(args.allow_network),
+        storage_state_path=str(args.storage_state) if args.storage_state else None,
         minimize_repros=not bool(args.no_minimize),
+        verify_repros=not bool(args.no_verify_repros),
         out_dir=args.out,
         repo_root=args.repo,
         include_taste=bool(args.include_taste),
@@ -632,9 +636,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_fuzz.add_argument("--max-states", type=int, default=16, help="Maximum unique UI states to explore")
     p_fuzz.add_argument("--max-actions", type=int, default=60, help="Maximum click/explore actions")
+    p_fuzz.add_argument("--max-depth", type=int, default=3, help="Maximum multi-step BFS depth (default: 3)")
     p_fuzz.add_argument("--max-inputs-per-field", type=int, default=4, help="Adversarial payloads per input")
     p_fuzz.add_argument("--time-budget", type=float, default=45.0, help="Max fuzzing time budget in seconds")
     p_fuzz.add_argument("--timeout-ms", type=int, default=12000, help="Per-navigation timeout in ms")
+    p_fuzz.add_argument("--storage-state", type=Path, default=None, help="Playwright storage_state JSON for authenticated sessions")
     p_fuzz.add_argument("--out", type=Path, default=None, help="Output directory for bug reel, screenshots, and Playwright repros")
     p_fuzz.add_argument("--repo", type=Path, default=None, help="Optional repo root for candidate source file:line mapping")
     p_fuzz.add_argument(
@@ -644,8 +650,10 @@ def build_parser() -> argparse.ArgumentParser:
         help="Return exit code 2 when findings meet threshold (default: none)",
     )
     p_fuzz.add_argument("--allow-mutations", action="store_true", help="Allow clicking destructive/mutating controls")
+    p_fuzz.add_argument("--allow-external-host", action="store_true", help="Explicitly authorize mutating fuzzing on non-localhost hosts")
     p_fuzz.add_argument("--allow-network", action="store_true", help="Allow network requests for local HTML files")
     p_fuzz.add_argument("--no-minimize", action="store_true", help="Skip delta-debug trace minimization")
+    p_fuzz.add_argument("--no-verify-repros", action="store_true", help="Skip fresh-context replay verification")
     p_fuzz.add_argument("--include-taste", action="store_true", help="Include subjective anti-slop defects")
     p_fuzz.add_argument("--json", action="store_true", help="Emit strict JSON report to stdout")
     p_fuzz.set_defaults(func=_cmd_fuzz)

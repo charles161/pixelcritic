@@ -448,6 +448,8 @@ def run_determinism_gate(
         max_states=max_states,
         max_actions=max_actions,
         time_budget_s=time_budget_s,
+        safe_mode=False,
+        allow_mutations=True,
         out_dir=str(run1_dir),
     )
     cfg2 = FuzzConfig(
@@ -458,6 +460,8 @@ def run_determinism_gate(
         max_states=max_states,
         max_actions=max_actions,
         time_budget_s=time_budget_s,
+        safe_mode=False,
+        allow_mutations=True,
         out_dir=str(run2_dir),
     )
 
@@ -571,6 +575,8 @@ def run_benchmark(
                     max_states=max_states,
                     max_actions=max_actions,
                     time_budget_s=time_budget_s,
+                    safe_mode=False,
+                    allow_mutations=True,
                     out_dir=str(app_out),
                 )
                 summary = _invoke_fuzz_target(fuzz_fn, cfg)

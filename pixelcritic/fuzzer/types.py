@@ -49,6 +49,25 @@ BugCategory = Literal[
     "visual_regression",
 ]
 
+EvidenceLevel = Literal[
+    "observed",
+    "reproduced",
+    "regression_test_verified",
+]
+
+FindingClassification = Literal[
+    "existing_debt",
+    "newly_discovered_state",
+    "stress_induced",
+    "pr_regression",
+]
+
+ExecutionStatus = Literal[
+    "complete",
+    "budget_reached",
+    "error",
+]
+
 ALL_VECTORS: tuple[str, ...] = (
     "states",
     "inputs",
@@ -160,6 +179,10 @@ class ExploitFinding:
     repro_ts_path: str | None = None
     source_locations: list[dict[str, Any]] = field(default_factory=list)
     occurrence_count: int = 1
+    evidence_level: EvidenceLevel = "observed"
+    classification: FindingClassification = "newly_discovered_state"
+    component_group: str = ""
+    sample_selectors: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -183,6 +206,10 @@ class ExploitFinding:
             "repro_ts_path": self.repro_ts_path,
             "source_locations": list(self.source_locations),
             "occurrence_count": int(self.occurrence_count),
+            "evidence_level": self.evidence_level,
+            "classification": self.classification,
+            "component_group": self.component_group,
+            "sample_selectors": list(self.sample_selectors),
         }
 
 
@@ -196,13 +223,17 @@ class FuzzConfig:
     vectors: tuple[str, ...] = ALL_VECTORS
     max_states: int = 16
     max_actions: int = 60
+    max_depth: int = 3
     max_inputs_per_field: int = 4
     time_budget_s: float = 45.0
     timeout_ms: int = 12000
     safe_mode: bool = True
     allow_mutations: bool = False
+    allow_external_host: bool = False
     allow_network: bool = False
+    storage_state_path: str | None = None
     minimize_repros: bool = True
+    verify_repros: bool = True
     out_dir: str | None = None
     repo_root: str | None = None
     include_taste: bool = False
@@ -231,6 +262,10 @@ class FuzzSummary:
     report_html_path: str | None = None
     report_json_path: str | None = None
     summary_md_path: str | None = None
+    execution_status: ExecutionStatus = "complete"
+    actions_failed: int = 0
+    max_depth_reached: int = 0
+    blocked_mutations: int = 0
 
     @property
     def critical_count(self) -> int:
@@ -253,6 +288,10 @@ class FuzzSummary:
             "states_explored": int(self.states_explored),
             "entry_points_discovered": int(self.entry_points_discovered),
             "actions_executed": int(self.actions_executed),
+            "actions_failed": int(self.actions_failed),
+            "max_depth_reached": int(self.max_depth_reached),
+            "blocked_mutations": int(self.blocked_mutations),
+            "execution_status": self.execution_status,
             "total_findings": len(self.findings),
             "counts_by_severity": {
                 "critical": self.critical_count,
@@ -261,6 +300,8 @@ class FuzzSummary:
             },
             "counts_by_category": _count_by(self.findings, lambda f: f.category),
             "counts_by_vector": _count_by(self.findings, lambda f: f.vector),
+            "counts_by_evidence_level": _count_by(self.findings, lambda f: f.evidence_level),
+            "counts_by_classification": _count_by(self.findings, lambda f: f.classification),
             "findings": [f.to_dict() for f in self.findings],
             "duration_ms": round(self.duration_ms, 2),
             "out_dir": self.out_dir,

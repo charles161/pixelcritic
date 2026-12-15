@@ -17,20 +17,26 @@ from playwright.sync_api import Browser, sync_playwright
 
 from pixelcritic.fuzzer.oracle import (
     CHAOS_HEADER_NAME,
+    SAFE_MODE_BLOCKED_HEADER_NAME,
     ActionTelemetry,
     ExploitRegistry,
     PageTelemetryRecorder,
+    capture_component_baseline_keys,
     capture_exploit_screenshot,
     capture_visual_baseline,
+    classify_finding_vector,
     detect_broken_assets,
     detect_differential_visual_exploits,
     detect_xss_canary,
     evaluate_action_exploits,
     evaluate_keyboard_a11y_probe,
+    filter_baseline_component_debt,
     make_exploit_fingerprint,
+    normalize_component_group,
     probe_dead_click,
 )
 from pixelcritic.fuzzer.types import ActionStep, ExploitFinding, NetworkChaosProfile
+from pixelcritic.runtime.baseline import BaselineEntry, BaselineSnapshot
 
 # ---------------------------------------------------------------------------
 # Hermetic local HTTP server fixture for real browser telemetry & asset tests
@@ -1000,7 +1006,7 @@ def test_dead_click_detector_precision_and_broken_assets_lazy_exclusion(
         page.goto(f"{fixture_server}/buggy", wait_until="networkidle")
         recorder.drain()
 
-        # 1. Truly dead button -> major dead_click_no_effect (verified twice)
+        # 1. Truly dead button -> advisory minor dead_click_no_effect (verified twice)
         dead_probe = probe_dead_click(page, "#dead-btn", telemetry=recorder, verify_twice=True)
         assert dead_probe["eligible"] is True
         assert dead_probe["verified_twice"] is True
@@ -1014,7 +1020,9 @@ def test_dead_click_detector_precision_and_broken_assets_lazy_exclusion(
             click_probe=dead_probe,
         )
         assert [f.category for f in dead_findings] == ["dead_click_no_effect"]
-        assert dead_findings[0].severity == "major"
+        assert dead_findings[0].severity == "minor"
+        assert "Suspected ineffective control (no observable effect): #dead-btn" == dead_findings[0].title
+        assert dead_findings[0].classification == "newly_discovered_state"
         assert dead_findings[0].evidence.get("bbox_1000") is not None
 
         # 2. Working toggle, disabled button, passive text, label, and input -> 0 dead clicks
@@ -1051,6 +1059,9 @@ def test_dead_click_detector_precision_and_broken_assets_lazy_exclusion(
         )
         assert [f.category for f in asset_findings] == ["broken_asset_404"]
         assert asset_findings[0].severity == "major"
+        assert asset_findings[0].title.startswith("Unavailable image (naturalWidth=0): ")
+        assert "/assets/does-not-exist.png" in asset_findings[0].title
+        assert asset_findings[0].component_group == "#broken-visible-img"
     finally:
         recorder.stop()
         context.close()
@@ -1200,4 +1211,711 @@ def test_annotate_exploit_box_truncates_long_label_on_narrow_mobile_without_hang
     elapsed = time.perf_counter() - t0
     assert elapsed < 2.0, f"Badge truncation hung: {elapsed:.2f}s"
     assert Image.open(io.BytesIO(out)).size == (320, 568)
+
+
+# ---------------------------------------------------------------------------
+# 6. Poteto P0 Checks: Component-Family Grouping, Stack Frames, Honest Oracle
+# ---------------------------------------------------------------------------
+
+
+def test_normalize_component_group_strips_dynamic_ids_and_nth_indices() -> None:
+    assert normalize_component_group("#score_50903153") == '*[id^="score_"]'
+    assert (
+        normalize_component_group(r"#\35 0903220 > td:nth-of-type(1) > span.rank")
+        == "td > span.rank"
+    )
+    assert normalize_component_group("article:nth-of-type(3) > p:nth-of-type(3)") == "article > p"
+    assert (
+        normalize_component_group("ul.filters > li:nth-of-type(3) > a")
+        == "ul.filters > li > a"
+    )
+    assert (
+        normalize_component_group("#item-a1b2c3d4-e5f6 > span.badge")
+        == '*[id^="item-"] > span.badge'
+    )
+    assert (
+        normalize_component_group("#item-a1b2c3d4-e5f6-4789-abcd-ef0123456789 > span.badge")
+        == '*[id^="item-"] > span.badge'
+    )
+    assert normalize_component_group("div.metrics > div:nth-child(2) > span.metric-sub") == (
+        "div.metrics > div > span.metric-sub"
+    )
+    assert normalize_component_group(r"#\35 0903220") == "*[id]"
+    assert (
+        normalize_component_group(r"tr#\35 0903220.athing > td:nth-of-type(3) > span.sitebit")
+        == "tr.athing > td > span.sitebit"
+    )
+    assert normalize_component_group("span#score_50903153.score") == 'span[id^="score_"].score'
+    assert normalize_component_group(r"#\3a r1\3a  > div.card") == "div.card"
+    assert (
+        normalize_component_group("settings-modal >> #plan-settings-modal > div:nth-of-type(2) > button")
+        == "settings-modal >> #plan-settings-modal > div > button"
+    )
+    # Static semantic IDs and attribute selectors containing # must stay untouched
+    assert normalize_component_group("#hero-copy") == "#hero-copy"
+    assert normalize_component_group("#legacy-low-contrast") == "#legacy-low-contrast"
+    assert normalize_component_group("#http-500-btn") == "#http-500-btn"
+    assert normalize_component_group("#card-facade") == "#card-facade"
+    assert normalize_component_group("a[href='#12345']") == "a[href='#12345']"
+    assert normalize_component_group("") == ""
+
+
+def test_hn_30_score_rows_and_pulseboard_cards_collapse_into_component_groups() -> None:
+    registry = ExploitRegistry()
+
+    # 30 simulated HN #score_509031XX contrast defects -> 1 single grouped finding!
+    for i in range(30):
+        sel = f"#score_509031{i:02d}"
+        fp = make_exploit_fingerprint(
+            category="visual_regression",
+            selector=sel,
+            error_signature="wcag_contrast_fail",
+            viewport="desktop",
+            visual_category="wcag_contrast_fail",
+        )
+        registry.add(
+            ExploitFinding(
+                finding_id=f"vis-{i}",
+                fingerprint=fp,
+                category="visual_regression",
+                severity="major",
+                title=f"Visual regression: wcag_contrast_fail ({sel})",
+                summary="Low contrast score label",
+                vector="states",
+                viewport="desktop",
+                url="https://news.ycombinator.com/news?p=2",
+                selector=sel,
+                visual_category="wcag_contrast_fail",
+            )
+        )
+
+    assert len(registry) == 1
+    score_finding = registry.all_findings()[0]
+    assert score_finding.occurrence_count == 30
+    assert score_finding.component_group == '*[id^="score_"]'
+    assert len(score_finding.sample_selectors) == 5
+    assert score_finding.sample_selectors == (
+        "#score_50903100",
+        "#score_50903101",
+        "#score_50903102",
+        "#score_50903103",
+        "#score_50903104",
+    )
+
+    # 30 HN rank rows (#\35 09032XX > td:nth-of-type(1) > span.rank) -> 1 additional finding!
+    for i in range(30):
+        sel = rf"#\35 09032{i:02d} > td:nth-of-type(1) > span.rank"
+        fp = make_exploit_fingerprint(
+            category="visual_regression",
+            selector=sel,
+            error_signature="wcag_contrast_fail",
+            viewport="desktop",
+            visual_category="wcag_contrast_fail",
+        )
+        registry.add(
+            ExploitFinding(
+                finding_id=f"rank-{i}",
+                fingerprint=fp,
+                category="visual_regression",
+                severity="major",
+                title="Visual regression: wcag_contrast_fail",
+                summary="Low contrast rank",
+                vector="states",
+                viewport="desktop",
+                url="https://news.ycombinator.com/news?p=2",
+                selector=sel,
+                visual_category="wcag_contrast_fail",
+            )
+        )
+
+    assert len(registry) == 2
+    by_group = {f.component_group: f for f in registry.all_findings()}
+    assert by_group["td > span.rank"].occurrence_count == 30
+    assert len(by_group["td > span.rank"].sample_selectors) == 5
+
+    # 3 identical PulseBoard .metric-sub dark-mode cards -> 1 grouped finding
+    pb_registry = ExploitRegistry()
+    for i in range(1, 4):
+        sel = f"div.metrics > div:nth-of-type({i}) > span.metric-sub"
+        fp = make_exploit_fingerprint(
+            category="visual_regression",
+            selector=sel,
+            error_signature="wcag_contrast_fail",
+            viewport="desktop",
+            visual_category="wcag_contrast_fail",
+        )
+        pb_registry.add(
+            ExploitFinding(
+                finding_id=f"pb-{i}",
+                fingerprint=fp,
+                category="visual_regression",
+                severity="major",
+                title="Visual regression: wcag_contrast_fail",
+                summary="Dark-mode contrast collapse",
+                vector="viewports",
+                viewport="desktop",
+                url="http://127.0.0.1/app1",
+                selector=sel,
+                visual_category="wcag_contrast_fail",
+            )
+        )
+    assert len(pb_registry) == 1
+    pb_f = pb_registry.all_findings()[0]
+    assert pb_f.occurrence_count == 3
+    assert pb_f.component_group == "div.metrics > div > span.metric-sub"
+    assert len(pb_f.sample_selectors) == 3
+
+    # 10 broken thumbnails in the same repeating list -> 1 grouped broken_asset_404 finding
+    img_registry = ExploitRegistry()
+    for i in range(1, 11):
+        sel = f"ul.gallery > li:nth-of-type({i}) > img.thumb"
+        fp = make_exploit_fingerprint(
+            category="broken_asset_404",
+            selector=sel,
+            error_signature=f"http://127.0.0.1/img/{i}.png",
+            viewport="desktop",
+        )
+        img_registry.add(
+            ExploitFinding(
+                finding_id=f"img-{i}",
+                fingerprint=fp,
+                category="broken_asset_404",
+                severity="major",
+                title=f"Unavailable image (naturalWidth=0): http://127.0.0.1/img/{i}.png",
+                summary="Unavailable image",
+                vector="states",
+                viewport="desktop",
+                url="http://127.0.0.1/gallery",
+                selector=sel,
+            )
+        )
+    assert len(img_registry) == 1
+    img_f = img_registry.all_findings()[0]
+    assert img_f.occurrence_count == 10
+    assert img_f.component_group == "ul.gallery > li > img.thumb"
+    assert len(img_f.sample_selectors) == 5
+
+
+def test_exploit_registry_shorter_trace_synchronizes_evidence_and_clears_stale_screenshot() -> None:
+    registry = ExploitRegistry()
+    fp = make_exploit_fingerprint(
+        category="visual_regression",
+        selector="#score_101",
+        error_signature="wcag_contrast_fail",
+        viewport="desktop",
+        visual_category="wcag_contrast_fail",
+    )
+
+    long_steps = (
+        ActionStep(kind="goto", value="http://127.0.0.1/p1"),
+        ActionStep(kind="click", selector="#next-1"),
+        ActionStep(kind="click", selector="#next-2"),
+        ActionStep(kind="click", selector="#next-3"),
+    )
+    short_steps = (
+        ActionStep(kind="goto", value="http://127.0.0.1/p1"),
+        ActionStep(kind="click", selector="#next-fast"),
+    )
+    longer_steps = long_steps + (ActionStep(kind="click", selector="#next-4"),)
+
+    f_long = ExploitFinding(
+        finding_id="f-long",
+        fingerprint=fp,
+        category="visual_regression",
+        severity="major",
+        title="Visual regression: wcag_contrast_fail (*[id^=\"score_\"])",
+        summary="Long-trace occurrence",
+        vector="states",
+        viewport="desktop",
+        url="http://127.0.0.1/p4",
+        selector="#score_101",
+        visual_category="wcag_contrast_fail",
+        evidence={"bbox_1000": [10, 10, 80, 40], "source": "long"},
+        steps=long_steps,
+    )
+    stored1, updated1 = registry.add_with_status(f_long)
+    assert updated1 is True
+    assert registry.last_trace_updated is True
+    registry.update_artifacts(fp, screenshot_path="/tmp/stale-long.png", repro_py_path="/tmp/stale.py")
+
+    # Adopting a shorter trace MUST replace evidence, url, selector, and invalidate stale screenshot!
+    f_short = ExploitFinding(
+        finding_id="f-short",
+        fingerprint=fp,
+        category="visual_regression",
+        severity="major",
+        title="Visual regression: wcag_contrast_fail (*[id^=\"score_\"])",
+        summary="Short-trace occurrence",
+        vector="states",
+        viewport="desktop",
+        url="http://127.0.0.1/p2",
+        selector="#score_202",
+        visual_category="wcag_contrast_fail",
+        evidence={"bbox_1000": [300, 400, 600, 460], "source": "short"},
+        steps=short_steps,
+    )
+    stored2, updated2 = registry.add_with_status(f_short)
+    assert updated2 is True
+    assert registry.last_trace_updated is True
+    assert stored2.occurrence_count == 2
+    assert stored2.steps == short_steps
+    assert stored2.url == "http://127.0.0.1/p2"
+    assert stored2.selector == "#score_202"
+    assert stored2.evidence == {"bbox_1000": [300, 400, 600, 460], "source": "short"}
+    assert stored2.screenshot_path is None
+    assert stored2.repro_py_path is None
+    assert "#score_101" in stored2.sample_selectors and "#score_202" in stored2.sample_selectors
+
+    # Re-attach synchronized screenshot for the short trace, then add a longer trace
+    registry.update_artifacts(fp, screenshot_path="/tmp/fresh-short.png")
+    f_longer = ExploitFinding(
+        finding_id="f-longer",
+        fingerprint=fp,
+        category="visual_regression",
+        severity="major",
+        title="Visual regression: wcag_contrast_fail (*[id^=\"score_\"])",
+        summary="Even longer occurrence",
+        vector="states",
+        viewport="desktop",
+        url="http://127.0.0.1/p5",
+        selector="#score_303",
+        visual_category="wcag_contrast_fail",
+        evidence={"bbox_1000": [1, 1, 2, 2], "source": "longer"},
+        steps=longer_steps,
+    )
+    stored3, updated3 = registry.add_with_status(f_longer)
+    assert updated3 is False
+    assert registry.last_trace_updated is False
+    assert stored3.occurrence_count == 3
+    assert stored3.steps == short_steps
+    assert stored3.evidence == {"bbox_1000": [300, 400, 600, 460], "source": "short"}
+    assert stored3.screenshot_path == "/tmp/fresh-short.png"
+    assert stored3.sample_selectors == ("#score_101", "#score_202", "#score_303")
+
+
+def test_js_exception_fingerprint_preserves_stack_frame_location() -> None:
+    # Same error in same script/function across different ports, lines, and triggering buttons -> SAME
+    fp_cart_a = make_exploit_fingerprint(
+        category="uncaught_js_exception",
+        selector="#btn-a",
+        error_signature=(
+            "TypeError: Cannot read properties of undefined (reading 'length')\n"
+            "    at applyDiscount (http://127.0.0.1:41234/static/cart.js?v=1:42:17)"
+        ),
+        viewport="desktop",
+    )
+    fp_cart_b = make_exploit_fingerprint(
+        category="uncaught_js_exception",
+        selector="#btn-b",
+        error_signature=(
+            "TypeError: Cannot read properties of undefined (reading 'length')\n"
+            "    at applyDiscount (http://localhost:59999/static/cart.js?v=2:108:3)"
+        ),
+        viewport="desktop",
+    )
+    assert fp_cart_a == fp_cart_b
+
+    # Same generic TypeError message in a DIFFERENT script file -> MUST STAY SEPARATE!
+    fp_nav = make_exploit_fingerprint(
+        category="uncaught_js_exception",
+        selector="#btn-b",
+        error_signature=(
+            "TypeError: Cannot read properties of undefined (reading 'length')\n"
+            "    at renderHeader (http://127.0.0.1:41234/static/nav.js:15:9)"
+        ),
+        viewport="desktop",
+    )
+    assert fp_cart_a != fp_nav
+
+    # Same generic TypeError in two different functions inside the same bundle -> SEPARATE!
+    fp_bundle_a = make_exploit_fingerprint(
+        category="uncaught_js_exception",
+        selector="#btn-a",
+        error_signature=(
+            "TypeError: Cannot read properties of null (reading 'value')\n"
+            "    at formatCart (http://127.0.0.1:41234/bundle.js:12:5)"
+        ),
+        viewport="desktop",
+    )
+    fp_bundle_b = make_exploit_fingerprint(
+        category="uncaught_js_exception",
+        selector="#btn-b",
+        error_signature=(
+            "TypeError: Cannot read properties of null (reading 'value')\n"
+            "    at renderSidebar (http://127.0.0.1:41234/bundle.js:99:3)"
+        ),
+        viewport="desktop",
+    )
+    assert fp_bundle_a != fp_bundle_b
+
+    # Skips builtin Array.map (<anonymous>) to anchor on the first meaningful app script frame
+    fp_builtin_wrapped = make_exploit_fingerprint(
+        category="uncaught_js_exception",
+        selector="#btn-a",
+        error_signature=(
+            "TypeError: Cannot read properties of undefined (reading 'length')\n"
+            "    at Array.map (<anonymous>)\n"
+            "    at applyDiscount (http://127.0.0.1:41234/static/cart.js:44:9)"
+        ),
+        viewport="desktop",
+    )
+    assert fp_builtin_wrapped == fp_cart_a
+
+
+def test_filter_baseline_component_debt_suppresses_hn_page2_and_keeps_new_regressions() -> None:
+    page1_baseline = BaselineSnapshot(
+        schema_version="1.0",
+        created_at="2026-12-15T00:00:00Z",
+        url="https://news.ycombinator.com/",
+        viewport="desktop",
+        entries=(
+            BaselineEntry(
+                fingerprint="wcag_contrast_fail:desktop:aaa",
+                category="wcag_contrast_fail",
+                severity="major",
+                viewport="desktop",
+                selector="#score_11111111",
+            ),
+            BaselineEntry(
+                fingerprint="wcag_contrast_fail:desktop:bbb",
+                category="wcag_contrast_fail",
+                severity="major",
+                viewport="desktop",
+                selector=r"#\31 1111111 > td:nth-of-type(1) > span.rank",
+            ),
+            BaselineEntry(
+                fingerprint="wcag_contrast_fail:desktop:ccc",
+                category="wcag_contrast_fail",
+                severity="major",
+                viewport="desktop",
+                selector=r"#\31 1111111 > td:nth-of-type(3) > span.sitebit",
+            ),
+        ),
+    )
+
+    keys = capture_component_baseline_keys(page1_baseline)
+    assert keys == frozenset(
+        {
+            ("wcag_contrast_fail", '*[id^="score_"]'),
+            ("wcag_contrast_fail", "td > span.rank"),
+            ("wcag_contrast_fail", "td > span.sitebit"),
+        }
+    )
+
+    def _vis(sel: str, vis_cat: str) -> ExploitFinding:
+        fp = make_exploit_fingerprint(
+            "visual_regression", sel, vis_cat, "desktop", visual_category=vis_cat
+        )
+        return ExploitFinding(
+            finding_id=f"v-{vis_cat}-{sel}",
+            fingerprint=fp,
+            category="visual_regression",
+            severity="major",
+            title=f"Visual regression: {vis_cat}",
+            summary=vis_cat,
+            vector="states",
+            viewport="desktop",
+            url="https://news.ycombinator.com/news?p=2",
+            selector=sel,
+            visual_category=vis_cat,
+            component_group=normalize_component_group(sel),
+        )
+
+    page2_findings = [
+        _vis("#score_99999999", "wcag_contrast_fail"),  # pre-existing debt -> SUPPRESS
+        _vis(r"#\39 9999999 > td:nth-of-type(1) > span.rank", "wcag_contrast_fail"),  # SUPPRESS
+        _vis(r"#\39 9999999 > td:nth-of-type(3) > span.sitebit", "wcag_contrast_fail"),  # SUPPRESS
+        _vis("#score_99999999", "horizontal_overflow"),  # NEW visual category -> KEEP
+        _vis("#new-promo-banner", "wcag_contrast_fail"),  # NEW component family -> KEEP
+        ExploitFinding(
+            finding_id="js-1",
+            fingerprint="f" * 40,
+            category="uncaught_js_exception",
+            severity="critical",
+            title="Uncaught JS exception",
+            summary="Real crash",
+            vector="states",
+            viewport="desktop",
+            url="https://news.ycombinator.com/news?p=2",
+            selector="#more-link",
+        ),  # Functional crash -> ALWAYS KEEP
+    ]
+
+    filtered = filter_baseline_component_debt(page2_findings, page1_baseline)
+    assert [(f.category, f.visual_category, f.selector) for f in filtered] == [
+        ("visual_regression", "horizontal_overflow", "#score_99999999"),
+        ("visual_regression", "wcag_contrast_fail", "#new-promo-banner"),
+        ("uncaught_js_exception", "", "#more-link"),
+    ]
+
+
+def test_four_way_finding_classification_and_override() -> None:
+    for vec in ("viewports", "dirty_data", "chaos"):
+        assert classify_finding_vector(vec) == "stress_induced"
+    for vec in ("states", "inputs", "a11y"):
+        assert classify_finding_vector(vec) == "newly_discovered_state"
+    assert classify_finding_vector("states", classification="pr_regression") == "pr_regression"
+    assert classify_finding_vector("viewports", classification="existing_debt") == "existing_debt"
+
+    with pytest.raises(ValueError, match="Unsupported finding classification"):
+        classify_finding_vector("states", classification="bogus")  # type: ignore[arg-type]
+
+    # Propagates through evaluate_action_exploits and evaluate_keyboard_a11y_probe
+    stress_findings = evaluate_action_exploits(
+        telemetry=ActionTelemetry(page_errors=["TypeError: boom"]),
+        viewport="desktop",
+        vector="chaos",
+    )
+    assert len(stress_findings) == 1
+    assert stress_findings[0].classification == "stress_induced"
+
+    pr_findings = evaluate_action_exploits(
+        telemetry=ActionTelemetry(page_errors=["TypeError: boom"]),
+        viewport="desktop",
+        vector="states",
+        classification="pr_regression",
+    )
+    assert len(pr_findings) == 1
+    assert pr_findings[0].classification == "pr_regression"
+
+    a11y_findings = evaluate_keyboard_a11y_probe(
+        {"focus_trap": True, "trap_selector": "#trap"},
+        viewport="desktop",
+        url="http://127.0.0.1/app",
+        vector="a11y",
+    )
+    assert a11y_findings[0].classification == "newly_discovered_state"
+    a11y_pr = evaluate_keyboard_a11y_probe(
+        {"focus_trap": True, "trap_selector": "#trap"},
+        viewport="desktop",
+        url="http://127.0.0.1/app",
+        vector="a11y",
+        classification="pr_regression",
+    )
+    assert a11y_pr[0].classification == "pr_regression"
+
+
+def test_xss_reflection_distinguishes_script_execution_vs_html_reflection_only(
+    browser: Browser, fixture_server: str
+) -> None:
+    context = browser.new_context(viewport={"width": 1440, "height": 900})
+    page = context.new_page()
+    recorder = PageTelemetryRecorder(page).start()
+    try:
+        page.goto(f"{fixture_server}/buggy", wait_until="networkidle")
+        recorder.drain()
+
+        # Case 1: Unescaped HTML reflection ONLY (no script execution observed) -> major
+        html_only_payload = '<span data-pc-xss-canary="1">reflected-markup</span>'
+        page.fill("#xss-input", html_only_payload)
+        page.click("#xss-render-btn")
+        page.wait_for_timeout(80)
+
+        findings_reflected = evaluate_action_exploits(
+            page,
+            telemetry=recorder.drain(),
+            viewport="desktop",
+            vector="inputs",
+            selector="#xss-input",
+            check_xss_canary=True,
+        )
+        xss_reflected = [f for f in findings_reflected if f.category == "xss_raw_html_reflection"]
+        assert len(xss_reflected) == 1
+        assert xss_reflected[0].severity == "major"
+        assert xss_reflected[0].evidence.get("script_executed") is False
+        assert "Unescaped HTML reflection (no script execution observed) in " in xss_reflected[0].title
+
+        # Case 2: Observed script execution (window.__pc_xss_fired === 1) -> critical
+        exec_payload = '<img src=x onerror="window.__pc_xss_fired=1" data-pc-xss-canary="1">'
+        page.fill("#xss-input", exec_payload)
+        page.click("#xss-render-btn")
+        page.wait_for_timeout(100)
+
+        findings_exec = evaluate_action_exploits(
+            page,
+            telemetry=recorder.drain(),
+            viewport="desktop",
+            vector="inputs",
+            selector="#xss-input",
+            check_xss_canary=True,
+        )
+        xss_exec = [f for f in findings_exec if f.category == "xss_raw_html_reflection"]
+        assert len(xss_exec) == 1
+        assert xss_exec[0].severity == "critical"
+        assert xss_exec[0].evidence.get("script_executed") is True
+        assert "XSS script execution via raw HTML injection in " in xss_exec[0].title
+    finally:
+        recorder.stop()
+        context.close()
+
+
+def test_safe_mode_blocked_403_produces_zero_spurious_findings(
+    browser: Browser, fixture_server: str
+) -> None:
+    context = browser.new_context(viewport={"width": 1440, "height": 900})
+    page = context.new_page()
+    recorder = PageTelemetryRecorder(page, strict_console=True).start()
+    try:
+        page.route(
+            "**/api/safe-mode-mutate",
+            lambda route: route.fulfill(
+                status=403,
+                headers={
+                    SAFE_MODE_BLOCKED_HEADER_NAME: "1",
+                    "Content-Type": "application/json",
+                },
+                body='{"blocked":true,"reason":"safe_mode"}',
+            ),
+        )
+        page.goto(f"{fixture_server}/clean", wait_until="networkidle")
+        recorder.drain()
+
+        # Trigger a blocked POST mutation -> Chromium logs 403 console noise, recorder MUST ignore it!
+        page.evaluate(
+            "() => fetch('/api/safe-mode-mutate', { method: 'POST', body: '{}' }).catch(() => {})"
+        )
+        page.wait_for_timeout(150)
+        tel = recorder.drain()
+
+        assert tel.console_errors == []
+        assert tel.console_error_entries == []
+        assert tel.http_5xx == []
+        assert tel.network_failures == []
+        assert len(tel.safe_mode_blocked_urls) == 1
+        assert tel.safe_mode_blocked_urls[0].endswith("/api/safe-mode-mutate")
+
+        findings = evaluate_action_exploits(
+            page,
+            telemetry=tel,
+            viewport="desktop",
+            strict_console=True,
+            report_network_failures=True,
+        )
+        assert findings == []
+    finally:
+        recorder.stop()
+        context.close()
+
+
+def test_live_js_exceptions_in_distinct_functions_keep_distinct_fingerprints(
+    browser: Browser,
+) -> None:
+    context = browser.new_context(viewport={"width": 1440, "height": 900})
+    page = context.new_page()
+    recorder = PageTelemetryRecorder(page).start()
+    registry = ExploitRegistry()
+    try:
+        page.set_content(
+            """<!doctype html>
+            <html><body>
+              <button id="b1">Cart Crash</button>
+              <button id="b2">Sidebar Crash</button>
+              <script>
+                function cartCalculateTotal() { const x = null; return x.length; }
+                function sidebarRenderBadges() { const y = null; return y.length; }
+                document.getElementById("b1").addEventListener("click", cartCalculateTotal);
+                document.getElementById("b2").addEventListener("click", sidebarRenderBadges);
+              </script>
+            </body></html>"""
+        )
+        recorder.drain()
+
+        page.click("#b1")
+        page.wait_for_timeout(40)
+        f1 = evaluate_action_exploits(
+            page, telemetry=recorder.drain(), viewport="desktop", selector="#b1"
+        )
+        assert len(f1) == 1
+
+        page.click("#b2")
+        page.wait_for_timeout(40)
+        f2 = evaluate_action_exploits(
+            page, telemetry=recorder.drain(), viewport="desktop", selector="#b2"
+        )
+        assert len(f2) == 1
+
+        registry.add_many(f1)
+        registry.add_many(f2)
+        assert len(registry) == 2
+        assert f1[0].fingerprint != f2[0].fingerprint
+    finally:
+        recorder.stop()
+        context.close()
+
+
+def test_live_hn_page2_suppresses_preexisting_component_debt_and_groups_new_family(
+    browser: Browser,
+) -> None:
+    """Live browser check: HN page 1 -> page 2 suppresses pre-existing #score_* & .rank contrast
+    debt while still catching & grouping genuinely new component-family regressions."""
+    context = browser.new_context(viewport={"width": 1440, "height": 900})
+    page = context.new_page()
+    try:
+        rows_p1 = "\n".join(
+            f'<tr id="{50903100 + i}"><td><span class="rank">{i + 1}.</span></td>'
+            f'<td><span id="score_{50903100 + i}" class="score">{10 + i} points</span></td></tr>'
+            for i in range(10)
+        )
+        page.set_content(
+            f"""<!doctype html>
+            <html lang="en"><head><meta charset="utf-8"><style>
+              body {{ margin: 0; padding: 16px; background: #f6f6ef; color: #000000; font-family: sans-serif; }}
+              .rank, .score {{ color: #c4c4b8; font-size: 13px; }}
+              .new-alert {{ color: #d6d6ca; font-size: 13px; }}
+            </style></head><body>
+              <table id="hn-list"><tbody>{rows_p1}</tbody></table>
+            </body></html>"""
+        )
+
+        baseline_p1 = capture_visual_baseline(page, viewport="desktop")
+        keys_p1 = capture_component_baseline_keys(baseline_p1)
+        assert ("wcag_contrast_fail", '*[id^="score_"]') in keys_p1
+        assert ("wcag_contrast_fail", "td > span.rank") in keys_p1
+
+        # Navigate to simulated "page 2" with completely new story IDs AND 4 newly introduced .new-alert items
+        page.evaluate(
+            """() => {
+                const tbody = document.querySelector('#hn-list tbody');
+                let html = '';
+                for (let i = 0; i < 10; i++) {
+                    const id = 99999100 + i;
+                    html += `<tr id="${id}"><td><span class="rank">${31 + i}.</span></td>`
+                          + `<td><span id="score_${id}" class="score">${20 + i} points</span></td></tr>`;
+                }
+                tbody.innerHTML = html;
+                const box = document.createElement('div');
+                box.className = 'alerts';
+                for (let j = 1; j <= 4; j++) {
+                    const p = document.createElement('p');
+                    p.className = 'new-alert';
+                    p.textContent = 'New page-2 warning banner item ' + j;
+                    box.appendChild(p);
+                }
+                document.body.appendChild(box);
+            }"""
+        )
+        page.wait_for_timeout(40)
+
+        p2_findings = detect_differential_visual_exploits(
+            page,
+            viewport="desktop",
+            baseline_snapshot=baseline_p1,
+            include_taste=False,
+            vector="states",
+        )
+        # Pre-existing #score_999991XX and td > span.rank debt on page 2 MUST be suppressed!
+        assert not any(f.component_group == '*[id^="score_"]' for f in p2_findings)
+        assert not any(f.component_group == "td > span.rank" for f in p2_findings)
+        # The 4 genuinely new <p class="new-alert"> elements collapse into 1 grouped finding!
+        assert len(p2_findings) == 1
+        alert_finding = p2_findings[0]
+        assert alert_finding.visual_category == "wcag_contrast_fail"
+        assert alert_finding.component_group == "p"
+        assert alert_finding.occurrence_count == 4
+        assert len(alert_finding.sample_selectors) == 4
+        assert alert_finding.classification == "newly_discovered_state"
+    finally:
+        context.close()
+
+
 

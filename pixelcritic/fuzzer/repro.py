@@ -1,7 +1,7 @@
 # Copyright 2026 PixelCritic Contributors
 # Licensed under the Apache License, Version 2.0
 
-"""Deterministic delta-debug trace minimizer, runnable Playwright repro exporter, and HTML bug reel."""
+"""Deterministic delta-debug trace minimizer, canonical Playwright repro exporter, and regression report."""
 
 from __future__ import annotations
 
@@ -22,6 +22,53 @@ from pixelcritic.fuzzer.types import (
     FuzzSummary,
     NetworkChaosKind,
 )
+
+DEFAULT_KEYBOARD_TAB_COUNT = 16
+
+_DIRTY_DATA_MODES: frozenset[str] = frozenset({"long_copy", "extreme_numbers", "rtl_flip"})
+_DIRTY_DATA_LONG_COPY_SUFFIX: str = " [Erweiterte Konfigurationsbeschreibung]"
+
+_SINGULAR_API_SEGMENTS: tuple[str, ...] = (
+    "me",
+    "self",
+    "current",
+    "profile",
+    "user",
+    "account",
+    "session",
+    "auth",
+    "config",
+    "configuration",
+    "status",
+    "health",
+    "summary",
+    "detail",
+    "details",
+    "item",
+    "cart",
+    "checkout",
+    "settings",
+    "address",
+    "progress",
+    "access",
+    "dashboard",
+    "overview",
+    "info",
+    "coupon",
+)
+
+_EVIDENCE_LEVEL_LABELS: dict[str, str] = {
+    "observed": "OBSERVED",
+    "reproduced": "REPRODUCED",
+    "regression_test_verified": "REGRESSION TEST VERIFIED",
+}
+
+_CLASSIFICATION_LABELS: dict[str, str] = {
+    "pr_regression": "PR Regression",
+    "stress_induced": "Stress-Induced",
+    "newly_discovered_state": "Newly Discovered",
+    "existing_debt": "Existing Debt",
+}
 
 SETUP_ACTION_KINDS: frozenset[str] = frozenset(
     {
@@ -246,18 +293,93 @@ def _detector_viewport_name(viewport: str) -> str:
 
 
 def _parse_tab_count(step: ActionStep) -> int:
-    raw = step.meta.get("count")
+    raw = step.meta.get("max_tabs", step.meta.get("count"))
     if isinstance(raw, int) and raw > 0:
         return min(raw, 50)
     if step.value.strip().isdigit():
         return max(1, min(int(step.value.strip()), 50))
-    return 12
+    return DEFAULT_KEYBOARD_TAB_COUNT
 
 
 def _parse_zoom_value(step: ActionStep) -> str:
-    raw = step.meta.get("zoom") or step.value or "2"
-    val = str(raw).strip()
-    return val or "2"
+    if isinstance(step.meta.get("zoom_percent"), (int, float)):
+        pct = max(25, min(500, int(round(float(step.meta["zoom_percent"])))))
+        return f"{pct}%"
+    if isinstance(step.meta.get("factor"), (int, float)):
+        pct = max(25, min(500, int(round(float(step.meta["factor"]) * 100))))
+        return f"{pct}%"
+    raw = str(step.meta.get("zoom") or step.value or "200%").strip()
+    if not raw:
+        return "200%"
+    if raw.endswith("%"):
+        try:
+            pct = max(25, min(500, int(round(float(raw[:-1])))))
+            return f"{pct}%"
+        except ValueError:
+            return raw
+    try:
+        val = float(raw)
+        pct = int(round(val * 100)) if val <= 10.0 else int(round(val))
+        pct = max(25, min(500, pct))
+        return f"{pct}%"
+    except ValueError:
+        return raw
+
+
+def _dirty_data_mode(step: ActionStep) -> str | None:
+    raw = (step.value or str(step.meta.get("mode", ""))).strip().lower()
+    if raw in _DIRTY_DATA_MODES:
+        return raw
+    return None
+
+
+def _resolve_select_action(step: ActionStep) -> tuple[str, str]:
+    resolved = step.meta.get("resolved_value")
+    if isinstance(resolved, str) and resolved:
+        return ("value", resolved)
+    val_low = step.value.strip().lower()
+    if val_low in ("first", "last"):
+        return ("index", val_low)
+    strat = str(step.meta.get("select_strategy", "")).strip().lower()
+    if not step.value.strip() and strat in ("first", "last"):
+        return ("index", strat)
+    return ("value", step.value)
+
+
+def _extract_expected_error_signature(finding: ExploitFinding) -> str:
+    ev = finding.evidence or {}
+    if finding.category == "uncaught_js_exception":
+        raw = str(ev.get("error") or ev.get("message") or ev.get("error_signature") or "").strip()
+    elif finding.category == "console_error":
+        raw = str(
+            ev.get("text") or ev.get("error") or ev.get("message") or ev.get("error_signature") or ""
+        ).strip()
+    else:
+        raw = ""
+    if not raw:
+        return ""
+    return raw.splitlines()[0].strip()[:160]
+
+
+def _extract_storage_state_path(finding: ExploitFinding) -> str:
+    ev = finding.evidence or {}
+    raw = ev.get("storage_state_path")
+    return str(raw).strip() if isinstance(raw, str) and raw.strip() else ""
+
+
+def _evidence_level_label(level: str) -> str:
+    return _EVIDENCE_LEVEL_LABELS.get(str(level or "").strip().lower(), "OBSERVED")
+
+
+def _classification_label(classification: str) -> str:
+    return _CLASSIFICATION_LABELS.get(
+        str(classification or "").strip().lower(),
+        "Newly Discovered",
+    )
+
+
+def _is_incomplete_run(summary: FuzzSummary) -> bool:
+    return summary.execution_status != "complete" or int(summary.actions_failed) > 0
 
 
 def _parse_scroll_target(step: ActionStep) -> tuple[str, int | str]:
@@ -359,40 +481,157 @@ def _normalize_target_expr_ts(step_url: str, finding: ExploitFinding, target: st
 # 3. Standalone Runnable Playwright Repro Generators (Python & TypeScript)
 # ---------------------------------------------------------------------------
 
+_APPLY_DIRTY_DATA_REPRO_JS = r"""({ mode, suffix }) => {
+  if (mode === 'rtl_flip') {
+    document.documentElement.setAttribute('dir', 'rtl');
+    return;
+  }
+  const isHidden = (el) => {
+    if (!el || el.nodeType !== Node.ELEMENT_NODE) return true;
+    const tag = el.tagName;
+    if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT' || tag === 'TEMPLATE' || tag === 'SVG') {
+      return true;
+    }
+    if (el.hidden) return true;
+    const cs = window.getComputedStyle(el);
+    return cs.display === 'none' || cs.visibility === 'hidden' || cs.visibility === 'collapse';
+  };
+  const isLongCopyTarget = (el) => {
+    const tag = el.tagName;
+    if (/^H[1-6]$/.test(tag) || tag === 'BUTTON' || tag === 'A' || tag === 'TH' || tag === 'TD') {
+      return true;
+    }
+    const role = (el.getAttribute('role') || '').toLowerCase();
+    if (role === 'heading' || role === 'button' || role === 'tab' || role === 'menuitem') return true;
+    const cls = typeof el.className === 'string' ? el.className : '';
+    return /\b(?:badge|pill|tag|chip|kpi|stat)\b/i.test(cls) || /(?:badge|pill|chip)/i.test(cls);
+  };
+  const mutateNumericText = (raw) => {
+    let out = raw;
+    out = out.replace(/\$\s?\d[\d,]*(?:\.\d+)?/g, '$9,999,999.99');
+    out = out.replace(/\u20ac\s?\d[\d,]*(?:\.\d+)?/g, '\u20ac9,999,999.99');
+    out = out.replace(/\u00a3\s?\d[\d,]*(?:\.\d+)?/g, '\u00a39,999,999.99');
+    out = out.replace(/\u00a5\s?\d[\d,]*(?:\.\d+)?/g, '\u00a59,999,999');
+    out = out.replace(/\b\d+(?:\.\d+)?%/g, '999.99%');
+    if (out === raw) {
+      out = out.replace(/(?<![A-Za-z_#:\$\u20ac\u00a3\u00a5-])\b\d[\d,]*(?:\.\d+)?\b(?![A-Za-z_%])/g, '9,999,999');
+    }
+    return out;
+  };
+  const seen = new Set();
+  const walk = (node, insideTarget) => {
+    if (!node) return;
+    if (node.nodeType === Node.TEXT_NODE) {
+      if (seen.has(node)) return;
+      const val = node.nodeValue || '';
+      if (!val.trim()) return;
+      if (mode === 'long_copy') {
+        if (!insideTarget) return;
+        seen.add(node);
+        if (!val.includes(suffix)) node.nodeValue = val.replace(/\s+$/, '') + suffix;
+      } else if (mode === 'extreme_numbers') {
+        seen.add(node);
+        const nextVal = mutateNumericText(val);
+        if (nextVal !== val) node.nodeValue = nextVal;
+      }
+      return;
+    }
+    if (node.nodeType === Node.ELEMENT_NODE) {
+      if (isHidden(node)) return;
+      const nextInside = insideTarget || (mode === 'long_copy' && isLongCopyTarget(node));
+      if (node.shadowRoot) {
+        for (const child of node.shadowRoot.childNodes) walk(child, nextInside);
+      }
+      for (const child of node.childNodes) walk(child, nextInside);
+    }
+  };
+  walk(document.body || document.documentElement, false);
+}"""
 
-def _emit_python_chaos(kind: NetworkChaosKind, pattern: str, indent: str) -> list[str]:
+_ACTIVE_ELEMENT_SIG_JS = (
+    "() => {"
+    " let a = document.activeElement;"
+    " while (a && a.shadowRoot && a.shadowRoot.activeElement) { a = a.shadowRoot.activeElement; }"
+    " return a ? (a.tagName + '#' + (a.id || '') + '.' + (typeof a.className === 'string' ? a.className : '')) : 'NONE';"
+    "}"
+)
+
+
+def _emit_python_chaos(
+    kind: NetworkChaosKind,
+    pattern: str,
+    indent: str,
+    *,
+    handler_idx: int = 0,
+) -> list[str]:
     if kind == "none":
         return [f"{indent}# network_chaos: none"]
 
-    lines: list[str] = []
+    fn_name = f"_handle_chaos_{handler_idx}" if handler_idx > 0 else "_handle_chaos"
+    lines: list[str] = [
+        f"{indent}def {fn_name}(route) -> None:",
+        f"{indent}    req = route.request",
+        f"{indent}    if _target_origin is not None and _origin_of(req.url) != _target_origin:",
+        f"{indent}        route.continue_()",
+        f"{indent}        return",
+        f'{indent}    if req.resource_type == "document":',
+        f"{indent}        route.continue_()",
+        f"{indent}        return",
+    ]
     if kind == "empty_json":
-        lines.append(
-            f"{indent}page.route("
-            f"{pattern!r}, "
-            'lambda route: route.fulfill(status=200, content_type="application/json", body="{}") '
-            'if route.request.resource_type in ("fetch", "xhr") else route.continue_())'
+        lines.extend(
+            [
+                f'{indent}    if req.resource_type in ("fetch", "xhr"):',
+                f'{indent}        body = "{{}}" if _is_singular_endpoint(req.url) else "[]"',
+                f"{indent}        route.fulfill(",
+                f"{indent}            status=200,",
+                f'{indent}            content_type="application/json; charset=utf-8",',
+                f'{indent}            headers={{"X-PixelCritic-Chaos": "1"}},',
+                f"{indent}            body=body,",
+                f"{indent}        )",
+                f"{indent}        return",
+            ]
         )
     elif kind == "http_500":
-        lines.append(
-            f"{indent}page.route("
-            f"{pattern!r}, "
-            'lambda route: route.fulfill(status=500, content_type="application/json", body=\'{"error":"injected_500"}\') '
-            'if route.request.resource_type in ("fetch", "xhr") else route.continue_())'
+        lines.extend(
+            [
+                f'{indent}    if req.resource_type in ("fetch", "xhr"):',
+                f"{indent}        route.fulfill(",
+                f"{indent}            status=500,",
+                f'{indent}            content_type="application/json; charset=utf-8",',
+                f'{indent}            headers={{"X-PixelCritic-Chaos": "1"}},',
+                f'{indent}            body=\'{{"error":"Injected 500 chaos"}}\',',
+                f"{indent}        )",
+                f"{indent}        return",
+            ]
         )
     elif kind == "broken_images":
-        lines.append(
-            f"{indent}page.route("
-            f"{pattern!r}, "
-            'lambda route: route.fulfill(status=404, body="") '
-            'if route.request.resource_type == "image" else route.continue_())'
+        lines.extend(
+            [
+                f'{indent}    if req.resource_type == "image":',
+                f"{indent}        route.fulfill(",
+                f"{indent}            status=404,",
+                f'{indent}            content_type="text/plain; charset=utf-8",',
+                f'{indent}            headers={{"X-PixelCritic-Chaos": "1"}},',
+                f'{indent}            body="Injected 404 image chaos",',
+                f"{indent}        )",
+                f"{indent}        return",
+            ]
         )
     elif kind == "network_abort":
-        lines.append(
-            f"{indent}page.route("
-            f"{pattern!r}, "
-            'lambda route: route.abort("failed") '
-            'if route.request.resource_type in ("fetch", "xhr") else route.continue_())'
+        lines.extend(
+            [
+                f'{indent}    if req.resource_type in ("fetch", "xhr"):',
+                f'{indent}        route.abort("failed")',
+                f"{indent}        return",
+            ]
         )
+    lines.extend(
+        [
+            f"{indent}    route.continue_()",
+            f"{indent}page.route({pattern!r}, {fn_name})",
+        ]
+    )
     return lines
 
 
@@ -401,13 +640,16 @@ def _emit_python_step(
     finding: ExploitFinding,
     target: str,
     indent: str,
+    *,
+    chaos_idx: int = 0,
 ) -> list[str]:
     kind = step.kind
     if kind == "goto":
         url_expr = _normalize_target_expr_py(step.value, finding, target)
         return [
-            f'{indent}page.goto({url_expr}, wait_until="domcontentloaded", timeout=15000)',
-            f"{indent}page.wait_for_timeout(150)",
+            f'{indent}page.goto({url_expr}, wait_until="load", timeout=15000)',
+            f"{indent}_settle_page(page)",
+            f"{indent}page.wait_for_timeout(80)",
         ]
     if kind == "click":
         sel = step.selector or finding.selector or "body"
@@ -423,10 +665,29 @@ def _emit_python_step(
         ]
     if kind == "fill":
         sel = step.selector or finding.selector or "input, textarea"
-        return [f"{indent}page.locator({sel!r}).first.fill({step.value!r}, timeout=5000)"]
+        return [f"{indent}_fill_resilient(page, {sel!r}, {step.value!r})"]
     if kind == "select":
         sel = step.selector or finding.selector or "select"
-        return [f"{indent}page.locator({sel!r}).first.select_option({step.value!r}, timeout=5000)"]
+        sel_mode, sel_val = _resolve_select_action(step)
+        if sel_mode == "index":
+            if sel_val == "last":
+                idx_js = (
+                    "(el) => { const enabled = Array.from(el.options || [])"
+                    ".map((o, i) => ({ i, disabled: o.disabled })).filter((o) => !o.disabled);"
+                    " return enabled.length ? enabled[enabled.length - 1].i : Math.max(0, (el.options || []).length - 1); }"
+                )
+            else:
+                idx_js = (
+                    "(el) => { const enabled = Array.from(el.options || [])"
+                    ".map((o, i) => ({ i, disabled: o.disabled })).filter((o) => !o.disabled);"
+                    " return enabled.length ? enabled[0].i : 0; }"
+                )
+            return [
+                f"{indent}_select_loc = page.locator({sel!r}).first",
+                f"{indent}_select_idx = _select_loc.evaluate({idx_js!r})",
+                f"{indent}_select_loc.select_option(index=int(_select_idx), timeout=5000)",
+            ]
+        return [f"{indent}page.locator({sel!r}).first.select_option({sel_val!r}, timeout=5000)"]
     if kind == "submit":
         if step.selector.strip():
             return [
@@ -472,6 +733,15 @@ def _emit_python_step(
             f'{indent}page.evaluate("(z) => {{ document.documentElement.style.zoom = String(z); }}", {zoom_val!r})'
         ]
     if kind == "inject_dirty_data":
+        dirty_mode = _dirty_data_mode(step)
+        if dirty_mode is not None:
+            return [
+                f"{indent}page.evaluate(",
+                f"{indent}    _APPLY_DIRTY_DATA_JS,",
+                f'{indent}    {{"mode": {dirty_mode!r}, "suffix": {_DIRTY_DATA_LONG_COPY_SUFFIX!r}}},',
+                f"{indent})",
+                f"{indent}page.wait_for_timeout(70)",
+            ]
         sel = step.selector or finding.selector
         return [
             f"{indent}page.evaluate(",
@@ -486,14 +756,14 @@ def _emit_python_step(
         ]
     if kind == "network_chaos":
         chaos_kind, pattern = _normalize_chaos_params(step, finding)
-        return _emit_python_chaos(chaos_kind, pattern, indent)
+        return _emit_python_chaos(chaos_kind, pattern, indent, handler_idx=chaos_idx)
     if kind == "keyboard_tab_probe":
         count = _parse_tab_count(step)
         return [
             f"{indent}for _ in range({count}):",
             f'{indent}    page.keyboard.press("Tab")',
             f"{indent}    _tab_trace.append(",
-            f'{indent}        page.evaluate("() => {{ const a = document.activeElement; return a ? (a.tagName + \'#\' + (a.id || \'\') + \'.\' + (typeof a.className === \'string\' ? a.className : \'\')) : \'NONE\'; }}")',
+            f"{indent}        page.evaluate({_ACTIVE_ELEMENT_SIG_JS!r})",
             f"{indent}    )",
         ]
     return [f"{indent}# Unrecognized action step: {kind!r}"]
@@ -533,11 +803,29 @@ def _emit_python_assertion(
     finding: ExploitFinding,
     steps: tuple[ActionStep, ...],
     indent: str,
+    *,
+    modal_precondition_emitted: bool = False,
 ) -> list[str]:
     cat = finding.category
     if cat == "uncaught_js_exception":
+        expected_sig = _extract_expected_error_signature(finding)
+        if expected_sig:
+            return [
+                f"{indent}expected_sig = {expected_sig!r}",
+                f"{indent}matching_errors = [err for err in page_errors if expected_sig.lower() in err.lower()]",
+                f'{indent}assert not matching_errors, f"Reproduced expected uncaught JS exception ({{expected_sig!r}}): {{matching_errors}}"',
+                f'{indent}assert not page_errors, f"Unexpected uncaught JS exception(s) (expected signature {{expected_sig!r}}): {{page_errors}}"',
+            ]
         return [f'{indent}assert not page_errors, f"Uncaught JS exception(s): {{page_errors}}"']
     if cat == "console_error":
+        expected_sig = _extract_expected_error_signature(finding)
+        if expected_sig:
+            return [
+                f"{indent}expected_sig = {expected_sig!r}",
+                f"{indent}matching_errors = [err for err in console_errors if expected_sig.lower() in err.lower()]",
+                f'{indent}assert not matching_errors, f"Reproduced expected console error ({{expected_sig!r}}): {{matching_errors}}"',
+                f'{indent}assert not console_errors, f"Unexpected console error(s) (expected signature {{expected_sig!r}}): {{console_errors}}"',
+            ]
         return [f'{indent}assert not console_errors, f"Console error(s): {{console_errors}}"']
     if cat == "http_5xx_crash":
         return [f'{indent}assert not server_5xx, f"HTTP 5xx server error(s): {{server_5xx}}"']
@@ -590,10 +878,10 @@ def _emit_python_assertion(
     if cat == "keyboard_focus_trap":
         return [
             f"{indent}if not _tab_trace:",
-            f"{indent}    for _ in range(12):",
+            f"{indent}    for _ in range({DEFAULT_KEYBOARD_TAB_COUNT}):",
             f'{indent}        page.keyboard.press("Tab")',
             f"{indent}        _tab_trace.append(",
-            f'{indent}            page.evaluate("() => {{ const a = document.activeElement; return a ? (a.tagName + \'#\' + (a.id || \'\') + \'.\' + (typeof a.className === \'string\' ? a.className : \'\')) : \'NONE\'; }}")',
+            f"{indent}            page.evaluate({_ACTIVE_ELEMENT_SIG_JS!r})",
             f"{indent}        )",
             f"{indent}focusable_count = page.evaluate(",
             f'{indent}    "() => Array.from(document.querySelectorAll(\'a[href], button, input, select, textarea, [tabindex]:not([tabindex=\\"-1\\"])\')).filter((el) => el.offsetParent !== null).length"',
@@ -609,18 +897,19 @@ def _emit_python_assertion(
         ]
     if cat == "modal_unclosable":
         modal_sel = finding.selector or "[role='dialog'], dialog[open], .modal"
-        pressed_escape = any(
-            s.kind == "press" and s.value.strip().lower() == "escape" for s in steps
-        )
         lines: list[str] = []
-        if not pressed_escape:
-            lines.append(f'{indent}page.keyboard.press("Escape")')
-            lines.append(f"{indent}page.wait_for_timeout(150)")
-        lines.extend(
-            [
-                f"{indent}modal = page.locator({modal_sel!r}).first",
-                f'{indent}assert modal.count() == 0 or not modal.is_visible(), f"Modal remained unclosable: {{{modal_sel!r}}}"',
-            ]
+        if not modal_precondition_emitted:
+            lines.extend(
+                [
+                    f"{indent}modal = page.locator({modal_sel!r}).first",
+                    f"{indent}expect(modal).to_be_visible(timeout=5000)",
+                    f'{indent}page.keyboard.press("Escape")',
+                    f'{indent}page.evaluate("() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))")',
+                    f"{indent}page.wait_for_timeout(150)",
+                ]
+            )
+        lines.append(
+            f'{indent}assert modal.count() == 0 or not modal.is_visible(), f"Modal remained unclosable after Escape: {{{modal_sel!r}}}"'
         )
         return lines
 
@@ -639,6 +928,22 @@ def generate_python_repro(
     init_w, init_h = _resolve_viewport_dimensions(finding.viewport)
     title_comment = _single_line_comment(finding.title)
     summary_comment = _single_line_comment(finding.summary)
+    ev_label = _evidence_level_label(finding.evidence_level)
+    cls_label = _classification_label(finding.classification)
+    storage_state_default = _extract_storage_state_path(finding)
+
+    chaos_kinds = [
+        _normalize_chaos_params(s, finding)[0]
+        for s in steps
+        if s.kind == "network_chaos"
+    ]
+    has_chaos = any(k != "none" for k in chaos_kinds)
+    has_empty_json_chaos = "empty_json" in chaos_kinds
+    has_dirty_mode = any(
+        s.kind == "inject_dirty_data" and _dirty_data_mode(s) is not None for s in steps
+    )
+    has_fill = any(s.kind == "fill" for s in steps)
+    needs_expect = finding.category == "modal_unclosable"
 
     dead_click_idx: int | None = None
     if finding.category == "dead_click_no_effect":
@@ -646,38 +951,161 @@ def generate_python_repro(
         if click_indices:
             dead_click_idx = click_indices[-1]
 
+    modal_escape_idx: int | None = None
+    if finding.category == "modal_unclosable":
+        for i, st in enumerate(steps):
+            if st.kind == "press" and st.value.strip().lower() == "escape":
+                modal_escape_idx = i
+                break
+
     lines: list[str] = [
         "# Copyright 2026 PixelCritic Contributors",
         "# Licensed under the Apache License, Version 2.0",
-        f"# PixelCritic Auto-Generated Repro [{finding.finding_id}] ({finding.severity.upper()} / {finding.category})",
+        f"# PixelCritic Auto-Generated Regression Test [{finding.finding_id}] ({finding.severity.upper()} / {finding.category} / {ev_label})",
+        f"# Classification: {cls_label}",
         f"# Title: {title_comment}",
         f"# Summary: {summary_comment}",
         "",
         "from __future__ import annotations",
         "",
         "import os",
-        "from pathlib import Path",
-        "",
-        "from playwright.sync_api import sync_playwright",
-        "",
-        f'TARGET_URL = os.environ.get("PIXELCRITIC_TARGET", {target!r})',
-        "",
-        "",
-        "def _resolve_url(raw: str) -> str:",
-        '    if raw.startswith(("http://", "https://", "file://", "data:", "about:")):',
-        "        return raw",
-        "    return Path(raw).resolve().as_uri()",
-        "",
-        "",
-        f"def {test_fn}() -> None:",
-        "    with sync_playwright() as p:",
-        "        browser = p.chromium.launch(headless=True)",
-        "        try:",
-        f'            context = browser.new_context(viewport={{"width": {init_w}, "height": {init_h}}})',
-        "            page = context.new_page()",
     ]
+    if has_empty_json_chaos:
+        lines.append("import re")
+    lines.append("from pathlib import Path")
+    if has_chaos:
+        lines.append("from urllib.parse import urlsplit")
+    lines.extend(
+        [
+            "",
+            "from playwright.sync_api import sync_playwright",
+        ]
+    )
+    if needs_expect:
+        lines.append("from playwright.sync_api import expect")
+
+    lines.append("")
+    lines.append(f'TARGET_URL = os.environ.get("PIXELCRITIC_TARGET_URL", {target!r})')
+    if storage_state_default:
+        lines.append(
+            f'STORAGE_STATE = os.environ.get("PIXELCRITIC_STORAGE_STATE", {storage_state_default!r})'
+        )
+    else:
+        lines.append('STORAGE_STATE = os.environ.get("PIXELCRITIC_STORAGE_STATE")')
+
+    lines.extend(
+        [
+            "",
+            "",
+            "def _resolve_url(raw: str) -> str:",
+            '    if raw.startswith(("http://", "https://", "file://", "data:", "about:")):',
+            "        return raw",
+            "    return Path(raw).resolve().as_uri()",
+            "",
+            "",
+            "def _settle_page(page) -> None:",
+            "    page.evaluate(",
+            '        "async () => {"',
+            '        " if (document.fonts && document.fonts.ready) {"',
+            '        " await Promise.race([document.fonts.ready.catch(() => undefined), new Promise((r) => setTimeout(r, 250))]);"',
+            '        " }"',
+            '        " await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));"',
+            '        "}"',
+            "    )",
+        ]
+    )
+
+    if has_fill:
+        lines.extend(
+            [
+                "",
+                "",
+                "def _fill_resilient(page, selector: str, value: str) -> None:",
+                "    loc = page.locator(selector).first",
+                "    try:",
+                "        loc.fill(value, timeout=5000)",
+                "    except Exception:",
+                "        loc.evaluate(",
+                '            "(el, val) => { if (el.isContentEditable) { el.textContent = val; } else { el.value = val; } el.dispatchEvent(new Event(\'input\', { bubbles: true })); el.dispatchEvent(new Event(\'change\', { bubbles: true })); }",',
+                "            value,",
+                "        )",
+            ]
+        )
+
+    if has_chaos:
+        lines.extend(
+            [
+                "",
+                "",
+                "def _origin_of(url: str) -> tuple[str, str] | None:",
+                '    parts = urlsplit(url or "")',
+                '    if parts.scheme.lower() not in ("http", "https") or not parts.netloc:',
+                "        return None",
+                "    return (parts.scheme.lower(), parts.netloc.lower())",
+            ]
+        )
+
+    if has_empty_json_chaos:
+        segs_repr = ", ".join(repr(s) for s in _SINGULAR_API_SEGMENTS)
+        lines.extend(
+            [
+                "",
+                f"_SINGULAR_API_SEGMENTS = frozenset({{{segs_repr}}})",
+                "",
+                "",
+                "def _is_singular_endpoint(url: str) -> bool:",
+                '    path = urlsplit(url).path.strip("/")',
+                "    if not path:",
+                "        return True",
+                '    last = path.rsplit("/", 1)[-1]',
+                '    if last.lower().endswith(".json"):',
+                "        last = last[:-5]",
+                "    low = last.lower()",
+                "    if not low or low in _SINGULAR_API_SEGMENTS:",
+                "        return True",
+                '    if re.match(r"^(?:\\d+|[0-9a-fA-F]{16,}|[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$", last):',
+                "        return True",
+                '    return not low.endswith("s")',
+            ]
+        )
+
+    if has_dirty_mode:
+        lines.extend(
+            [
+                "",
+                f'_APPLY_DIRTY_DATA_JS = r"""{_APPLY_DIRTY_DATA_REPRO_JS}"""',
+            ]
+        )
+
+    is_mobile_ctx = init_w <= 768
+    ctx_parts = [
+        f'"viewport": {{"width": {init_w}, "height": {init_h}}}',
+        '"reduced_motion": "reduce"',
+        f'"device_scale_factor": {2 if is_mobile_ctx else 1}',
+    ]
+    if is_mobile_ctx:
+        ctx_parts.extend(['"is_mobile": True', '"has_touch": True'])
+    ctx_literal = "{" + ", ".join(ctx_parts) + "}"
+
+    lines.extend(
+        [
+            "",
+            "",
+            f"def {test_fn}() -> None:",
+            "    with sync_playwright() as p:",
+            "        browser = p.chromium.launch(headless=True)",
+            "        try:",
+            f"            context_options = {ctx_literal}",
+            "            if STORAGE_STATE:",
+            '                context_options["storage_state"] = STORAGE_STATE',
+            "            context = browser.new_context(**context_options)",
+            "            page = context.new_page()",
+        ]
+    )
 
     indent = " " * 12
+    if has_chaos:
+        lines.append(f"{indent}_target_origin = _origin_of(_resolve_url(TARGET_URL))")
     needs_tab_trace = finding.category == "keyboard_focus_trap" or any(
         s.kind == "keyboard_tab_probe" for s in steps
     )
@@ -696,15 +1124,24 @@ def generate_python_repro(
         "})"
     )
 
+    chaos_counter = 0
+    modal_precondition_emitted = False
+    modal_sel = finding.selector or "[role='dialog'], dialog[open], .modal"
     for idx, step in enumerate(steps):
+        if finding.category == "modal_unclosable" and modal_escape_idx == idx:
+            lines.append(f"{indent}modal = page.locator({modal_sel!r}).first")
+            lines.append(f"{indent}expect(modal).to_be_visible(timeout=5000)")
+            modal_precondition_emitted = True
         if finding.category == "dead_click_no_effect" and dead_click_idx == idx:
             lines.append(f"{indent}before_state = page.evaluate({state_js!r})")
             lines.append(f"{indent}_tracking_click_requests = True")
-            lines.extend(_emit_python_step(step, finding, target, indent))
+            lines.extend(_emit_python_step(step, finding, target, indent, chaos_idx=chaos_counter))
             lines.append(f"{indent}_tracking_click_requests = False")
             lines.append(f"{indent}after_state = page.evaluate({state_js!r})")
         else:
-            lines.extend(_emit_python_step(step, finding, target, indent))
+            lines.extend(_emit_python_step(step, finding, target, indent, chaos_idx=chaos_counter))
+        if step.kind == "network_chaos":
+            chaos_counter += 1
 
     if finding.category == "dead_click_no_effect" and dead_click_idx is None:
         click_sel = finding.selector or "button, a"
@@ -716,7 +1153,14 @@ def generate_python_repro(
         lines.append(f"{indent}after_state = page.evaluate({state_js!r})")
 
     lines.append("")
-    lines.extend(_emit_python_assertion(finding, steps, indent))
+    lines.extend(
+        _emit_python_assertion(
+            finding,
+            steps,
+            indent,
+            modal_precondition_emitted=modal_precondition_emitted,
+        )
+    )
     lines.extend(
         [
             "        finally:",
@@ -735,44 +1179,68 @@ def _emit_ts_chaos(kind: NetworkChaosKind, pattern: str, indent: str) -> list[st
     if kind == "none":
         return [f"{indent}// network_chaos: none"]
     pat = _ts_str(pattern)
+    header = [
+        f"{indent}await page.route({pat}, async (route) => {{",
+        f"{indent}  const req = route.request();",
+        f"{indent}  if (targetOrigin !== null && originOf(req.url()) !== targetOrigin) {{",
+        f"{indent}    await route.continue();",
+        f"{indent}    return;",
+        f"{indent}  }}",
+        f"{indent}  if (req.resourceType() === 'document') {{",
+        f"{indent}    await route.continue();",
+        f"{indent}    return;",
+        f"{indent}  }}",
+    ]
     if kind == "empty_json":
-        return [
-            f"{indent}await page.route({pat}, async (route) => {{",
-            f"{indent}  if (['fetch', 'xhr'].includes(route.request().resourceType())) {{",
-            f"{indent}    await route.fulfill({{ status: 200, contentType: 'application/json', body: '{{}}' }});",
-            f"{indent}  }} else {{",
-            f"{indent}    await route.continue();",
+        return header + [
+            f"{indent}  if (['fetch', 'xhr'].includes(req.resourceType())) {{",
+            f"{indent}    const body = isSingularEndpoint(req.url()) ? '{{}}' : '[]';",
+            f"{indent}    await route.fulfill({{",
+            f"{indent}      status: 200,",
+            f"{indent}      contentType: 'application/json; charset=utf-8',",
+            f"{indent}      headers: {{ 'X-PixelCritic-Chaos': '1' }},",
+            f"{indent}      body,",
+            f"{indent}    }});",
+            f"{indent}    return;",
             f"{indent}  }}",
+            f"{indent}  await route.continue();",
             f"{indent}}});",
         ]
     if kind == "http_500":
-        return [
-            f"{indent}await page.route({pat}, async (route) => {{",
-            f"{indent}  if (['fetch', 'xhr'].includes(route.request().resourceType())) {{",
-            f"{indent}    await route.fulfill({{ status: 500, contentType: 'application/json', body: '{{\"error\":\"injected_500\"}}' }});",
-            f"{indent}  }} else {{",
-            f"{indent}    await route.continue();",
+        return header + [
+            f"{indent}  if (['fetch', 'xhr'].includes(req.resourceType())) {{",
+            f"{indent}    await route.fulfill({{",
+            f"{indent}      status: 500,",
+            f"{indent}      contentType: 'application/json; charset=utf-8',",
+            f"{indent}      headers: {{ 'X-PixelCritic-Chaos': '1' }},",
+            f"{indent}      body: '{{\"error\":\"Injected 500 chaos\"}}',",
+            f"{indent}    }});",
+            f"{indent}    return;",
             f"{indent}  }}",
+            f"{indent}  await route.continue();",
             f"{indent}}});",
         ]
     if kind == "broken_images":
-        return [
-            f"{indent}await page.route({pat}, async (route) => {{",
-            f"{indent}  if (route.request().resourceType() === 'image') {{",
-            f"{indent}    await route.fulfill({{ status: 404, body: '' }});",
-            f"{indent}  }} else {{",
-            f"{indent}    await route.continue();",
+        return header + [
+            f"{indent}  if (req.resourceType() === 'image') {{",
+            f"{indent}    await route.fulfill({{",
+            f"{indent}      status: 404,",
+            f"{indent}      contentType: 'text/plain; charset=utf-8',",
+            f"{indent}      headers: {{ 'X-PixelCritic-Chaos': '1' }},",
+            f"{indent}      body: 'Injected 404 image chaos',",
+            f"{indent}    }});",
+            f"{indent}    return;",
             f"{indent}  }}",
+            f"{indent}  await route.continue();",
             f"{indent}}});",
         ]
     if kind == "network_abort":
-        return [
-            f"{indent}await page.route({pat}, async (route) => {{",
-            f"{indent}  if (['fetch', 'xhr'].includes(route.request().resourceType())) {{",
+        return header + [
+            f"{indent}  if (['fetch', 'xhr'].includes(req.resourceType())) {{",
             f"{indent}    await route.abort('failed');",
-            f"{indent}  }} else {{",
-            f"{indent}    await route.continue();",
+            f"{indent}    return;",
             f"{indent}  }}",
+            f"{indent}  await route.continue();",
             f"{indent}}});",
         ]
     return [f"{indent}// network_chaos: {kind}"]
@@ -788,8 +1256,9 @@ def _emit_ts_step(
     if kind == "goto":
         url_expr = _normalize_target_expr_ts(step.value, finding, target)
         return [
-            f"{indent}await page.goto({url_expr}, {{ waitUntil: 'domcontentloaded', timeout: 15000 }});",
-            f"{indent}await page.waitForTimeout(150);",
+            f"{indent}await page.goto({url_expr}, {{ waitUntil: 'load', timeout: 15000 }});",
+            f"{indent}await settlePage();",
+            f"{indent}await page.waitForTimeout(80);",
         ]
     if kind == "click":
         sel = _ts_str(step.selector or finding.selector or "body")
@@ -805,10 +1274,27 @@ def _emit_ts_step(
         ]
     if kind == "fill":
         sel = _ts_str(step.selector or finding.selector or "input, textarea")
-        return [f"{indent}await page.locator({sel}).first().fill({_ts_str(step.value)}, {{ timeout: 5000 }});"]
+        return [f"{indent}await fillResilient({sel}, {_ts_str(step.value)});"]
     if kind == "select":
         sel = _ts_str(step.selector or finding.selector or "select")
-        return [f"{indent}await page.locator({sel}).first().selectOption({_ts_str(step.value)}, {{ timeout: 5000 }});"]
+        sel_mode, sel_val = _resolve_select_action(step)
+        if sel_mode == "index":
+            pick_expr = (
+                "enabled.length ? enabled[enabled.length - 1].i : Math.max(0, (el.options || []).length - 1)"
+                if sel_val == "last"
+                else "enabled.length ? enabled[0].i : 0"
+            )
+            return [
+                f"{indent}{{",
+                f"{indent}  const selectLoc = page.locator({sel}).first();",
+                f"{indent}  const optIdx = await selectLoc.evaluate((el: HTMLSelectElement) => {{",
+                f"{indent}    const enabled = Array.from(el.options || []).map((o, i) => ({{ i, disabled: o.disabled }})).filter((o) => !o.disabled);",
+                f"{indent}    return {pick_expr};",
+                f"{indent}  }});",
+                f"{indent}  await selectLoc.selectOption({{ index: optIdx }}, {{ timeout: 5000 }});",
+                f"{indent}}}",
+            ]
+        return [f"{indent}await page.locator({sel}).first().selectOption({_ts_str(sel_val)}, {{ timeout: 5000 }});"]
     if kind == "submit":
         if step.selector.strip():
             sel = _ts_str(step.selector)
@@ -854,6 +1340,12 @@ def _emit_ts_step(
         zoom_val = _ts_str(_parse_zoom_value(step))
         return [f"{indent}await page.evaluate((z) => {{ (document.documentElement.style as any).zoom = String(z); }}, {zoom_val});"]
     if kind == "inject_dirty_data":
+        dirty_mode = _dirty_data_mode(step)
+        if dirty_mode is not None:
+            return [
+                f"{indent}await applyDirtyDataStress({_ts_str(dirty_mode)});",
+                f"{indent}await page.waitForTimeout(70);",
+            ]
         sel = _ts_str(step.selector or finding.selector)
         val = _ts_str(step.value)
         return [
@@ -880,7 +1372,7 @@ def _emit_ts_step(
         return [
             f"{indent}for (let i = 0; i < {count}; i += 1) {{",
             f"{indent}  await page.keyboard.press('Tab');",
-            f"{indent}  tabTrace.push(await page.evaluate(() => {{ const a = document.activeElement; return a ? `${{a.tagName}}#${{a.id || ''}}.${{typeof a.className === 'string' ? a.className : ''}}` : 'NONE'; }}));",
+            f"{indent}  tabTrace.push(await page.evaluate(() => {{ let a: Element | null = document.activeElement; while (a && a.shadowRoot && a.shadowRoot.activeElement) {{ a = a.shadowRoot.activeElement; }} return a ? `${{a.tagName}}#${{a.id || ''}}.${{typeof a.className === 'string' ? a.className : ''}}` : 'NONE'; }}));",
             f"{indent}}}",
         ]
     return [f"{indent}// Unrecognized action step: {_single_line_comment(kind)}"]
@@ -920,11 +1412,31 @@ def _emit_ts_assertion(
     finding: ExploitFinding,
     steps: tuple[ActionStep, ...],
     indent: str,
+    *,
+    modal_precondition_emitted: bool = False,
 ) -> list[str]:
     cat = finding.category
     if cat == "uncaught_js_exception":
+        expected_sig = _extract_expected_error_signature(finding)
+        if expected_sig:
+            sig_ts = _ts_str(expected_sig)
+            return [
+                f"{indent}const expectedSig = {sig_ts};",
+                f"{indent}const matchingErrors = pageErrors.filter((err) => err.toLowerCase().includes(expectedSig.toLowerCase()));",
+                f"{indent}expect(matchingErrors, `Reproduced expected uncaught JS exception (${{expectedSig}})`).toEqual([]);",
+                f"{indent}expect(pageErrors, `Unexpected uncaught JS exception(s) (expected signature: ${{expectedSig}})`).toEqual([]);",
+            ]
         return [f"{indent}expect(pageErrors, 'Uncaught JS exception(s) detected').toEqual([]);"]
     if cat == "console_error":
+        expected_sig = _extract_expected_error_signature(finding)
+        if expected_sig:
+            sig_ts = _ts_str(expected_sig)
+            return [
+                f"{indent}const expectedSig = {sig_ts};",
+                f"{indent}const matchingErrors = consoleErrors.filter((err) => err.toLowerCase().includes(expectedSig.toLowerCase()));",
+                f"{indent}expect(matchingErrors, `Reproduced expected console error (${{expectedSig}})`).toEqual([]);",
+                f"{indent}expect(consoleErrors, `Unexpected console error(s) (expected signature: ${{expectedSig}})`).toEqual([]);",
+            ]
         return [f"{indent}expect(consoleErrors, 'Console error(s) detected').toEqual([]);"]
     if cat == "http_5xx_crash":
         return [f"{indent}expect(server5xx, 'HTTP 5xx response(s) detected').toEqual([]);"]
@@ -982,9 +1494,9 @@ def _emit_ts_assertion(
     if cat == "keyboard_focus_trap":
         return [
             f"{indent}if (tabTrace.length === 0) {{",
-            f"{indent}  for (let i = 0; i < 12; i += 1) {{",
+            f"{indent}  for (let i = 0; i < {DEFAULT_KEYBOARD_TAB_COUNT}; i += 1) {{",
             f"{indent}    await page.keyboard.press('Tab');",
-            f"{indent}    tabTrace.push(await page.evaluate(() => {{ const a = document.activeElement; return a ? `${{a.tagName}}#${{a.id || ''}}.${{typeof a.className === 'string' ? a.className : ''}}` : 'NONE'; }}));",
+            f"{indent}    tabTrace.push(await page.evaluate(() => {{ let a: Element | null = document.activeElement; while (a && a.shadowRoot && a.shadowRoot.activeElement) {{ a = a.shadowRoot.activeElement; }} return a ? `${{a.tagName}}#${{a.id || ''}}.${{typeof a.className === 'string' ? a.className : ''}}` : 'NONE'; }}));",
             f"{indent}  }}",
             f"{indent}}}",
             f"{indent}const focusableCount = await page.evaluate(() =>",
@@ -993,18 +1505,29 @@ def _emit_ts_assertion(
             f"{indent});",
             f"{indent}if (focusableCount >= 2) {{",
             f"{indent}  expect(new Set(tabTrace).size, 'Keyboard focus trapped on a single control').toBeGreaterThanOrEqual(2);",
+            f"{indent}  let maxStreak = 1;",
+            f"{indent}  let streak = 1;",
+            f"{indent}  for (let i = 1; i < tabTrace.length; i += 1) {{",
+            f"{indent}    streak = tabTrace[i] === tabTrace[i - 1] ? streak + 1 : 1;",
+            f"{indent}    maxStreak = Math.max(maxStreak, streak);",
+            f"{indent}  }}",
+            f"{indent}  expect(maxStreak, 'Keyboard focus stuck on repeated element').toBeLessThan(6);",
             f"{indent}}}",
         ]
     if cat == "modal_unclosable":
         modal_sel = _ts_str(finding.selector or "[role='dialog'], dialog[open], .modal")
-        pressed_escape = any(
-            s.kind == "press" and s.value.strip().lower() == "escape" for s in steps
-        )
         lines: list[str] = []
-        if not pressed_escape:
-            lines.append(f"{indent}await page.keyboard.press('Escape');")
-            lines.append(f"{indent}await page.waitForTimeout(150);")
-        lines.append(f"{indent}await expect(page.locator({modal_sel}).first()).toBeHidden();")
+        if not modal_precondition_emitted:
+            lines.extend(
+                [
+                    f"{indent}const modal = page.locator({modal_sel}).first();",
+                    f"{indent}await expect(modal).toBeVisible({{ timeout: 5000 }});",
+                    f"{indent}await page.keyboard.press('Escape');",
+                    f"{indent}await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));",
+                    f"{indent}await page.waitForTimeout(150);",
+                ]
+            )
+        lines.append(f"{indent}await expect(modal).toBeHidden();")
         return lines
 
     return [f"{indent}expect(true).toBe(true);"]
@@ -1016,7 +1539,22 @@ def generate_typescript_repro(finding: ExploitFinding, target: str) -> str:
     init_w, init_h = _resolve_viewport_dimensions(finding.viewport)
     title_comment = _single_line_comment(finding.title)
     summary_comment = _single_line_comment(finding.summary)
+    ev_label = _evidence_level_label(finding.evidence_level)
+    cls_label = _classification_label(finding.classification)
+    storage_state_default = _extract_storage_state_path(finding)
     test_title = _ts_str(f"[{finding.finding_id}] {title_comment}")
+
+    chaos_kinds = [
+        _normalize_chaos_params(s, finding)[0]
+        for s in steps
+        if s.kind == "network_chaos"
+    ]
+    has_chaos = any(k != "none" for k in chaos_kinds)
+    has_empty_json_chaos = "empty_json" in chaos_kinds
+    has_dirty_mode = any(
+        s.kind == "inject_dirty_data" and _dirty_data_mode(s) is not None for s in steps
+    )
+    has_fill = any(s.kind == "fill" for s in steps)
 
     dead_click_idx: int | None = None
     if finding.category == "dead_click_no_effect":
@@ -1024,23 +1562,209 @@ def generate_typescript_repro(finding: ExploitFinding, target: str) -> str:
         if click_indices:
             dead_click_idx = click_indices[-1]
 
+    modal_escape_idx: int | None = None
+    if finding.category == "modal_unclosable":
+        for i, st in enumerate(steps):
+            if st.kind == "press" and st.value.strip().lower() == "escape":
+                modal_escape_idx = i
+                break
+
     lines: list[str] = [
         "// Copyright 2026 PixelCritic Contributors",
         "// Licensed under the Apache License, Version 2.0",
-        f"// PixelCritic Auto-Generated Repro [{finding.finding_id}] ({finding.severity.upper()} / {finding.category})",
+        f"// PixelCritic Auto-Generated Regression Test [{finding.finding_id}] ({finding.severity.upper()} / {finding.category} / {ev_label})",
+        f"// Classification: {cls_label}",
         f"// Title: {title_comment}",
         f"// Summary: {summary_comment}",
         "",
         "import { test, expect } from '@playwright/test';",
         "",
-        f"const TARGET_URL = process.env.PIXELCRITIC_TARGET || {_ts_str(target)};",
-        "",
-        f"test.use({{ viewport: {{ width: {init_w}, height: {init_h} }} }});",
-        "",
-        f"test({test_title}, async ({{ page }}) => {{",
+        f"const TARGET_URL = process.env.PIXELCRITIC_TARGET_URL || {_ts_str(target)};",
     ]
+    if storage_state_default:
+        lines.append(
+            f"const STORAGE_STATE = process.env.PIXELCRITIC_STORAGE_STATE || {_ts_str(storage_state_default)};"
+        )
+    else:
+        lines.append("const STORAGE_STATE = process.env.PIXELCRITIC_STORAGE_STATE || undefined;")
+
+    if has_chaos:
+        lines.extend(
+            [
+                "",
+                "function originOf(rawUrl: string): string | null {",
+                "  try {",
+                "    const parsed = new URL(rawUrl);",
+                "    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;",
+                "    return parsed.origin.toLowerCase();",
+                "  } catch {",
+                "    return null;",
+                "  }",
+                "}",
+            ]
+        )
+
+    if has_empty_json_chaos:
+        segs_ts = ", ".join(_ts_str(s) for s in _SINGULAR_API_SEGMENTS)
+        lines.extend(
+            [
+                "",
+                f"const SINGULAR_API_SEGMENTS = new Set([{segs_ts}]);",
+                "",
+                "function isSingularEndpoint(rawUrl: string): boolean {",
+                "  let pathname = '';",
+                "  try {",
+                "    pathname = new URL(rawUrl).pathname;",
+                "  } catch {",
+                "    pathname = rawUrl;",
+                "  }",
+                "  const trimmed = pathname.replace(/^\\/+|\\/+$/g, '');",
+                "  if (!trimmed) return true;",
+                "  let last = trimmed.split('/').pop() || '';",
+                "  if (last.toLowerCase().endsWith('.json')) last = last.slice(0, -5);",
+                "  const low = last.toLowerCase();",
+                "  if (!low || SINGULAR_API_SEGMENTS.has(low)) return true;",
+                "  if (/^(?:\\d+|[0-9a-fA-F]{16,}|[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$/.test(last)) {",
+                "    return true;",
+                "  }",
+                "  return !low.endsWith('s');",
+                "}",
+            ]
+        )
+
+    is_mobile_ts = init_w <= 768
+    ts_use_lines = [
+        "",
+        "test.use({",
+        f"  viewport: {{ width: {init_w}, height: {init_h} }},",
+        "  reducedMotion: 'reduce',",
+        f"  deviceScaleFactor: {2 if is_mobile_ts else 1},",
+    ]
+    if is_mobile_ts:
+        ts_use_lines.extend(["  isMobile: true,", "  hasTouch: true,"])
+    ts_use_lines.extend(
+        [
+            "  ...(STORAGE_STATE ? { storageState: STORAGE_STATE } : {}),",
+            "});",
+            "",
+            f"test({test_title}, async ({{ page }}) => {{",
+        ]
+    )
+    lines.extend(ts_use_lines)
 
     indent = "  "
+    lines.extend(
+        [
+            f"{indent}const settlePage = async () => {{",
+            f"{indent}  await page.evaluate(async () => {{",
+            f"{indent}    if (document.fonts && document.fonts.ready) {{",
+            f"{indent}      await Promise.race([",
+            f"{indent}        document.fonts.ready.catch(() => undefined),",
+            f"{indent}        new Promise((r) => setTimeout(r, 250)),",
+            f"{indent}      ]);",
+            f"{indent}    }}",
+            f"{indent}    await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));",
+            f"{indent}  }});",
+            f"{indent}}};",
+        ]
+    )
+
+    if has_fill:
+        lines.extend(
+            [
+                f"{indent}const fillResilient = async (selector: string, value: string) => {{",
+                f"{indent}  const loc = page.locator(selector).first();",
+                f"{indent}  try {{",
+                f"{indent}    await loc.fill(value, {{ timeout: 5000 }});",
+                f"{indent}  }} catch {{",
+                f"{indent}    await loc.evaluate((el, val) => {{",
+                f"{indent}      if ((el as HTMLElement).isContentEditable) {{",
+                f"{indent}        el.textContent = val;",
+                f"{indent}      }} else {{",
+                f"{indent}        (el as HTMLInputElement | HTMLTextAreaElement).value = val;",
+                f"{indent}      }}",
+                f"{indent}      el.dispatchEvent(new Event('input', {{ bubbles: true }}));",
+                f"{indent}      el.dispatchEvent(new Event('change', {{ bubbles: true }}));",
+                f"{indent}    }}, value);",
+                f"{indent}  }}",
+                f"{indent}}};",
+            ]
+        )
+
+    if has_dirty_mode:
+        lines.extend(
+            [
+                f"{indent}const applyDirtyDataStress = async (mode: string) => {{",
+                f"{indent}  await page.evaluate(({{ mode, suffix }}: {{ mode: string; suffix: string }}) => {{",
+                f"{indent}    if (mode === 'rtl_flip') {{",
+                f"{indent}      document.documentElement.setAttribute('dir', 'rtl');",
+                f"{indent}      return;",
+                f"{indent}    }}",
+                f"{indent}    const isHidden = (el: Element): boolean => {{",
+                f"{indent}      const tag = el.tagName;",
+                f"{indent}      if (['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'SVG'].includes(tag)) return true;",
+                f"{indent}      if ((el as HTMLElement).hidden) return true;",
+                f"{indent}      const cs = window.getComputedStyle(el);",
+                f"{indent}      return cs.display === 'none' || cs.visibility === 'hidden' || cs.visibility === 'collapse';",
+                f"{indent}    }};",
+                f"{indent}    const isLongCopyTarget = (el: Element): boolean => {{",
+                f"{indent}      const tag = el.tagName;",
+                f"{indent}      if (tag === 'A' && el.closest && el.closest('header, nav') && window.getComputedStyle(el).whiteSpace === 'nowrap') return false;",
+                f"{indent}      if (/^H[1-6]$/.test(tag) || ['BUTTON', 'A', 'TH', 'TD'].includes(tag)) return true;",
+                f"{indent}      const role = (el.getAttribute('role') || '').toLowerCase();",
+                f"{indent}      if (['heading', 'button', 'tab', 'menuitem'].includes(role)) return true;",
+                f"{indent}      const cls = typeof el.className === 'string' ? el.className : '';",
+                f"{indent}      return /\\b(?:badge|pill|tag|chip|kpi|stat)\\b/i.test(cls) || /(?:badge|pill|chip)/i.test(cls);",
+                f"{indent}    }};",
+                f"{indent}    const mutateNum = (raw: string): string => {{",
+                f"{indent}      let out = raw",
+                f"{indent}        .replace(/\\$\\s?\\d[\\d,]*(?:\\.\\d+)?/g, '$9,999,999.99')",
+                f"{indent}        .replace(/\\u20ac\\s?\\d[\\d,]*(?:\\.\\d+)?/g, '\\u20ac9,999,999.99')",
+                f"{indent}        .replace(/\\u00a3\\s?\\d[\\d,]*(?:\\.\\d+)?/g, '\\u00a39,999,999.99')",
+                f"{indent}        .replace(/\\u00a5\\s?\\d[\\d,]*(?:\\.\\d+)?/g, '\\u00a59,999,999')",
+                f"{indent}        .replace(/\\b\\d+(?:\\.\\d+)?%/g, '999.99%');",
+                f"{indent}      if (out === raw) {{",
+                f"{indent}        out = out.replace(/(?<![A-Za-z_#:\\$\\u20ac\\u00a3\\u00a5-])\\b\\d[\\d,]*(?:\\.\\d+)?\\b(?![A-Za-z_%])/g, '9,999,999');",
+                f"{indent}      }}",
+                f"{indent}      return out;",
+                f"{indent}    }};",
+                f"{indent}    const seen = new Set<Node>();",
+                f"{indent}    const walk = (node: Node | null, insideTarget: boolean): void => {{",
+                f"{indent}      if (!node) return;",
+                f"{indent}      if (node.nodeType === Node.TEXT_NODE) {{",
+                f"{indent}        if (seen.has(node)) return;",
+                f"{indent}        const val = node.nodeValue || '';",
+                f"{indent}        if (!val.trim()) return;",
+                f"{indent}        if (mode === 'long_copy') {{",
+                f"{indent}          if (!insideTarget) return;",
+                f"{indent}          seen.add(node);",
+                f"{indent}          if (!val.includes(suffix)) node.nodeValue = val.replace(/\\s+$/, '') + suffix;",
+                f"{indent}        }} else if (mode === 'extreme_numbers') {{",
+                f"{indent}          seen.add(node);",
+                f"{indent}          const nextVal = mutateNum(val);",
+                f"{indent}          if (nextVal !== val) node.nodeValue = nextVal;",
+                f"{indent}        }}",
+                f"{indent}        return;",
+                f"{indent}      }}",
+                f"{indent}      if (node.nodeType === Node.ELEMENT_NODE) {{",
+                f"{indent}        const el = node as Element;",
+                f"{indent}        if (isHidden(el)) return;",
+                f"{indent}        const nextInside = insideTarget || (mode === 'long_copy' && isLongCopyTarget(el));",
+                f"{indent}        if (el.shadowRoot) {{",
+                f"{indent}          for (const ch of Array.from(el.shadowRoot.childNodes)) walk(ch, nextInside);",
+                f"{indent}        }}",
+                f"{indent}        for (const ch of Array.from(el.childNodes)) walk(ch, nextInside);",
+                f"{indent}      }}",
+                f"{indent}    }};",
+                f"{indent}    walk(document.body || document.documentElement, false);",
+                f"{indent}  }}, {{ mode, suffix: {_ts_str(_DIRTY_DATA_LONG_COPY_SUFFIX)} }});",
+                f"{indent}}};",
+            ]
+        )
+
+    if has_chaos:
+        lines.append(f"{indent}const targetOrigin = originOf(TARGET_URL);")
+
     needs_tab_trace = finding.category == "keyboard_focus_trap" or any(
         s.kind == "keyboard_tab_probe" for s in steps
     )
@@ -1059,7 +1783,13 @@ def generate_typescript_repro(finding: ExploitFinding, target: str) -> str:
         " })"
     )
 
+    modal_precondition_emitted = False
+    modal_sel_ts = _ts_str(finding.selector or "[role='dialog'], dialog[open], .modal")
     for idx, step in enumerate(steps):
+        if finding.category == "modal_unclosable" and modal_escape_idx == idx:
+            lines.append(f"{indent}const modal = page.locator({modal_sel_ts}).first();")
+            lines.append(f"{indent}await expect(modal).toBeVisible({{ timeout: 5000 }});")
+            modal_precondition_emitted = True
         if finding.category == "dead_click_no_effect" and dead_click_idx == idx:
             lines.append(f"{indent}const beforeState = await page.evaluate({ts_state_fn});")
             lines.append(f"{indent}trackingClickRequests = true;")
@@ -1079,7 +1809,14 @@ def generate_typescript_repro(finding: ExploitFinding, target: str) -> str:
         lines.append(f"{indent}const afterState = await page.evaluate({ts_state_fn});")
 
     lines.append("")
-    lines.extend(_emit_ts_assertion(finding, steps, indent))
+    lines.extend(
+        _emit_ts_assertion(
+            finding,
+            steps,
+            indent,
+            modal_precondition_emitted=modal_precondition_emitted,
+        )
+    )
     lines.append("});")
     lines.append("")
     return "\n".join(lines)
@@ -1159,7 +1896,7 @@ def _display_rel_path(raw_path: str | None, base_dir: Path | None) -> str:
 
 
 def render_summary_markdown(summary: FuzzSummary) -> str:
-    """Render a compact coding-agent repair brief ready to paste into Claude Code / Cursor / Codex."""
+    """Render a compact regression report ready to paste into Claude Code / Cursor / Codex."""
     vectors_csv = ",".join(summary.vectors)
     viewports_csv = ",".join(summary.viewports)
     repro_cmd = (
@@ -1169,15 +1906,31 @@ def render_summary_markdown(summary: FuzzSummary) -> str:
         f"--viewports {viewports_csv}"
     )
     base_dir = Path(summary.out_dir) if summary.out_dir else None
+    is_incomplete = _is_incomplete_run(summary)
+
+    coverage_bits = [
+        f"`{summary.states_explored}` states",
+        f"`{summary.entry_points_discovered}` entry points",
+        f"`{summary.actions_executed}` actions",
+    ]
+    if int(summary.actions_failed) > 0:
+        coverage_bits.append(f"`{int(summary.actions_failed)}` failed")
+    if int(summary.max_depth_reached) > 0:
+        coverage_bits.append(f"max depth `{int(summary.max_depth_reached)}`")
+    if int(summary.blocked_mutations) > 0:
+        coverage_bits.append(f"`{int(summary.blocked_mutations)}` blocked mutations")
 
     lines: list[str] = [
-        "# PixelCritic Fuzz Repair Brief",
+        "# PixelCritic Regression Report",
         "",
         f"- **Target:** `{_md_inline(summary.target, max_len=180)}`",
-        f"- **Seed:** `{summary.seed}` | **Duration:** `{summary.duration_ms:.1f} ms`",
-        f"- **Coverage:** `{summary.states_explored}` states, `{summary.entry_points_discovered}` entry points, `{summary.actions_executed}` actions",
         (
-            f"- **Findings:** `{len(summary.findings)}` total "
+            f"- **Seed:** `{summary.seed}` | **Duration:** `{summary.duration_ms:.1f} ms` | "
+            f"**Execution Status:** `{summary.execution_status}`"
+        ),
+        f"- **Coverage:** {', '.join(coverage_bits)}",
+        (
+            f"- **Reproducible Browser Findings:** `{len(summary.findings)}` total "
             f"(`{summary.critical_count}` critical, `{summary.major_count}` major, `{summary.minor_count}` minor)"
         ),
         f"- **Reproduce Run:** `{_md_inline(repro_cmd, max_len=240)}`",
@@ -1185,15 +1938,40 @@ def render_summary_markdown(summary: FuzzSummary) -> str:
     ]
 
     if not summary.findings:
+        if is_incomplete:
+            lines.extend(
+                [
+                    "## Status: Incomplete Run (0 findings observed before budget/errors — coverage incomplete)",
+                    "",
+                    (
+                        f"Execution ended with status `{summary.execution_status}` and "
+                        f"`{int(summary.actions_failed)}` failed action(s). "
+                        "Zero findings observed before stopping does not establish full coverage."
+                    ),
+                    "",
+                ]
+            )
+        else:
+            lines.extend(
+                [
+                    "## Status: All Clear (0 Findings)",
+                    "",
+                    "Completed run cleanly with 0 reproducible browser findings triggered.",
+                    "",
+                ]
+            )
+        return "\n".join(lines)
+
+    if is_incomplete:
         lines.extend(
             [
-                "## Status: All Clear (0 Exploits)",
-                "",
-                "No reproducible crashes, security reflections, broken assets, or structural defects were triggered.",
+                (
+                    f"> **Warning: Incomplete Run** (execution status `{summary.execution_status}`, "
+                    f"`{int(summary.actions_failed)}` failed action(s) — coverage incomplete)."
+                ),
                 "",
             ]
         )
-        return "\n".join(lines)
 
     ordered = sorted(
         summary.findings,
@@ -1206,19 +1984,35 @@ def render_summary_markdown(summary: FuzzSummary) -> str:
         if finding.minimal_steps and len(finding.steps) > len(finding.minimal_steps):
             shrink_note = f" (minimized {len(finding.steps)} -> {len(finding.minimal_steps)} steps)"
 
+        ev_label = _evidence_level_label(finding.evidence_level)
+        cls_label = _classification_label(finding.classification)
+
         lines.extend(
             [
                 f"## [{finding.severity.upper()}] {finding.finding_id}: {_md_inline(finding.title, max_len=140)}",
                 "",
+                f"- **Evidence Level:** `{ev_label}` | **Classification:** `{cls_label}`",
                 (
                     f"- **Category:** `{finding.category}` | **Vector:** `{finding.vector}` | "
-                    f"**Viewport:** `{finding.viewport}` | **Occurrences:** `{finding.occurrence_count}`"
+                    f"**Viewport:** `{finding.viewport}` | **Occurrences:** `{int(finding.occurrence_count)}`"
                 ),
                 f"- **URL:** `{_md_inline(finding.url, max_len=160)}`",
             ]
         )
+        if finding.component_group:
+            lines.append(
+                f"- **Component Group:** `{_md_inline(finding.component_group, max_len=120)}` "
+                f"(`{int(finding.occurrence_count)}` grouped occurrence(s))"
+            )
         if finding.selector:
             lines.append(f"- **Selector:** `{_md_inline(finding.selector, max_len=120)}`")
+        if finding.sample_selectors:
+            shown_samples = [
+                f"`{_md_inline(s, max_len=80)}`" for s in finding.sample_selectors[:8]
+            ]
+            extra = len(finding.sample_selectors) - len(shown_samples)
+            extra_note = f" (+{extra} more)" if extra > 0 else ""
+            lines.append(f"- **Sample Selectors:** {', '.join(shown_samples)}{extra_note}")
         if finding.chaos_profile.kind != "none":
             lines.append(
                 f"- **Network Chaos:** `{finding.chaos_profile.kind}` (`{_md_inline(finding.chaos_profile.url_pattern, max_len=80)}`)"
@@ -1407,15 +2201,30 @@ def _render_finding_card_html(
     else:
         visual_html = (
             "<div class='shot-placeholder'>"
-            "<div class='shot-placeholder-eyebrow'>Runtime Exploit Capture</div>"
+            "<div class='shot-placeholder-eyebrow'>Runtime Finding Capture</div>"
             f"<div class='shot-placeholder-cat'>{_esc(finding.category)}</div>"
             f"<div class='shot-placeholder-url'>{_esc(finding.url)}</div>"
             f"{f'<code class=\"shot-placeholder-sel\">{_esc(finding.selector)}</code>' if finding.selector else ''}"
             "</div>"
         )
 
+    ev_key = str(finding.evidence_level or "observed").strip().lower()
+    if ev_key not in _EVIDENCE_LEVEL_LABELS:
+        ev_key = "observed"
+    ev_label = _evidence_level_label(ev_key)
+
+    cls_key = str(finding.classification or "newly_discovered_state").strip().lower()
+    if cls_key not in _CLASSIFICATION_LABELS:
+        cls_key = "newly_discovered_state"
+    cls_label = _classification_label(cls_key)
+
+    group_chip = (
+        f"<span class='chip chip-group'>group:{_esc(finding.component_group)}</span>"
+        if finding.component_group
+        else ""
+    )
     occ_html = (
-        f"<span class='chip chip-neutral'>&times;{int(finding.occurrence_count)}</span>"
+        f"<span class='chip chip-neutral' title='Grouped occurrences'>&times;{int(finding.occurrence_count)}</span>"
         if finding.occurrence_count > 1
         else ""
     )
@@ -1429,6 +2238,29 @@ def _render_finding_card_html(
         if finding.selector
         else ""
     )
+    group_line = ""
+    if finding.component_group or finding.occurrence_count > 1:
+        group_name = finding.component_group or finding.selector or finding.category
+        group_line = (
+            "<div class='meta-line'>"
+            "<span class='meta-k'>Group</span>"
+            f"<code>{_esc(group_name)}</code>"
+            f"<span class='muted'>({int(finding.occurrence_count)} occurrences)</span>"
+            "</div>"
+        )
+    samples_line = ""
+    if finding.sample_selectors:
+        sample_chips = "".join(
+            f"<code class='sample-sel'>{_esc(s)}</code>" for s in finding.sample_selectors[:8]
+        )
+        rem = len(finding.sample_selectors) - min(len(finding.sample_selectors), 8)
+        rem_html = f"<span class='muted'>+{rem} more</span>" if rem > 0 else ""
+        samples_line = (
+            "<div class='meta-line'>"
+            "<span class='meta-k'>Samples</span>"
+            f"<span class='sample-sel-list'>{sample_chips}{rem_html}</span>"
+            "</div>"
+        )
     evidence_html = _render_evidence_html(finding)
     source_html = _render_source_locations_html(finding)
     steps_html = _render_steps_html(finding, target)
@@ -1437,14 +2269,18 @@ def _render_finding_card_html(
     card_id = f"finding-{idx:02d}"
     return (
         f"<article class='bug-card sev-{sev_cls}' id='{card_id}' "
-        f"data-severity='{_esc(sev_cls)}' data-vector='{_esc(finding.vector)}'>"
+        f"data-severity='{_esc(sev_cls)}' data-vector='{_esc(finding.vector)}' "
+        f"data-evidence-level='{_esc(ev_key)}' data-classification='{_esc(cls_key)}'>"
         "<header class='bug-head'>"
         "<div class='bug-badges'>"
         f"<span class='sev-badge sev-{sev_cls}'>{_esc(finding.severity.upper())}</span>"
+        f"<span class='ev-badge ev-{_esc(ev_key)}'>{_esc(ev_label)}</span>"
+        f"<span class='cls-badge cls-{_esc(cls_key)}'>{_esc(cls_label)}</span>"
         f"<span class='chip chip-id'>{_esc(finding.finding_id)}</span>"
         f"<span class='chip chip-cat'>{_esc(finding.category)}</span>"
         f"<span class='chip chip-vec'>{_esc(finding.vector)}</span>"
         f"<span class='chip chip-vp'>{_esc(finding.viewport)}</span>"
+        f"{group_chip}"
         f"{chaos_html}"
         f"{occ_html}"
         "</div>"
@@ -1457,6 +2293,8 @@ def _render_finding_card_html(
         "<div class='meta-card'>"
         f"<div class='meta-line'><span class='meta-k'>URL</span><code>{_esc(finding.url)}</code></div>"
         f"{selector_line}"
+        f"{group_line}"
+        f"{samples_line}"
         f"{evidence_html}"
         "</div>"
         f"{source_html}"
@@ -1588,6 +2426,8 @@ code, pre { font-family: var(--mono); }
   background: var(--surface); border: 1px solid var(--border); font-size: 12px; color: var(--ink-muted);
 }
 .meta-pill strong { color: var(--ink); font-family: var(--mono); font-weight: 600; }
+.meta-pill.is-warn { background: var(--maj-bg); border-color: var(--maj-bd); color: var(--maj); }
+.meta-pill.is-warn strong { color: var(--maj); }
 .theme-btn {
   padding: 6px 12px; border-radius: 999px; border: 1px solid var(--border-strong);
   background: var(--surface); color: var(--ink); font-size: 12px; font-weight: 600; cursor: pointer;
@@ -1608,6 +2448,7 @@ code, pre { font-family: var(--mono); }
 .metric.is-crit .metric-value { color: var(--crit); }
 .metric.is-maj .metric-value { color: var(--maj); }
 .metric.is-min .metric-value { color: var(--min); }
+.metric-sub { margin-top: 4px; font-size: 11px; color: var(--maj); font-family: var(--mono); font-weight: 600; }
 
 .filter-bar {
   display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px;
@@ -1643,12 +2484,31 @@ code, pre { font-family: var(--mono); }
 .sev-badge.sev-critical { color: var(--crit); background: var(--crit-bg); border-color: var(--crit-bd); }
 .sev-badge.sev-major { color: var(--maj); background: var(--maj-bg); border-color: var(--maj-bd); }
 .sev-badge.sev-minor { color: var(--min); background: var(--min-bg); border-color: var(--min-bd); }
+.ev-badge {
+  font-size: 10px; font-weight: 700; letter-spacing: 0.05em; padding: 2px 8px; border-radius: 6px; border: 1px solid var(--border);
+  background: var(--surface-subtle); color: var(--ink-muted);
+}
+.ev-badge.ev-reproduced { color: var(--min); background: var(--min-bg); border-color: var(--min-bd); }
+.ev-badge.ev-regression_test_verified { color: var(--ok); background: var(--ok-bg); border-color: var(--ok-bd); }
+.cls-badge {
+  font-size: 11px; font-weight: 600; padding: 2px 8px; border-radius: 6px; border: 1px solid var(--border);
+  background: var(--surface); color: var(--ink);
+}
+.cls-badge.cls-pr_regression { color: var(--crit); background: var(--crit-bg); border-color: var(--crit-bd); }
+.cls-badge.cls-stress_induced { color: var(--maj); background: var(--maj-bg); border-color: var(--maj-bd); }
+.cls-badge.cls-newly_discovered_state { color: var(--min); background: var(--min-bg); border-color: var(--min-bd); }
+.cls-badge.cls-existing_debt { color: var(--ink-muted); background: var(--surface-subtle); border-color: var(--border); }
 .chip {
   font-size: 11px; font-family: var(--mono); padding: 2px 8px; border-radius: 6px;
   background: var(--surface-subtle); border: 1px solid var(--border); color: var(--ink-muted);
 }
 .chip-id { color: var(--ink); font-weight: 600; }
+.chip-group { color: var(--ink); }
 .chip-chaos { color: var(--maj); }
+.sample-sel-list { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; }
+.sample-sel {
+  font-size: 11px; padding: 1px 6px; border-radius: 5px; background: var(--surface); border: 1px solid var(--border);
+}
 .bug-title { margin: 0; font-size: 18px; font-weight: 700; letter-spacing: -0.015em; word-break: break-word; }
 .bug-summary { margin: 6px 0 0; font-size: 14px; color: var(--ink-muted); word-break: break-word; }
 
@@ -1760,6 +2620,21 @@ code, pre { font-family: var(--mono); }
 }
 .clean-state h2 { margin: 0; color: var(--ok); font-size: 22px; }
 .clean-state p { margin: 8px auto 0; max-width: 560px; color: var(--ink-muted); font-size: 14px; }
+
+.incomplete-state {
+  background: var(--maj-bg); border: 1px solid var(--maj-bd); border-radius: var(--radius);
+  padding: 32px 28px; text-align: center;
+}
+.incomplete-state h2 { margin: 0; color: var(--maj); font-size: 20px; }
+.incomplete-state p { margin: 8px auto 0; max-width: 640px; color: var(--ink-muted); font-size: 14px; }
+.incomplete-banner {
+  background: var(--maj-bg); border: 1px solid var(--maj-bd); color: var(--maj);
+  border-radius: var(--radius); padding: 12px 16px; margin-bottom: 16px; font-size: 13px;
+}
+.section-eyebrow {
+  margin: 0 0 10px; font-size: 12px; text-transform: uppercase; letter-spacing: 0.08em;
+  color: var(--ink-muted); font-weight: 700;
+}
 
 .lightbox {
   position: fixed; inset: 0; background: rgba(0, 0, 0, 0.82); display: flex; align-items: center; justify-content: center;
@@ -1893,12 +2768,13 @@ _BUG_REEL_JS = """
 
 
 def render_html_bug_reel(summary: FuzzSummary, out_path: Path | str) -> Path:
-    """Render a self-contained, offline, XSS-safe HTML visual bug reel to out_path."""
+    """Render a self-contained, offline, XSS-safe HTML PixelCritic Regression Report to out_path."""
     target_path = Path(out_path)
     target_path.parent.mkdir(parents=True, exist_ok=True)
     html_dir = target_path.parent
 
     total = len(summary.findings)
+    is_incomplete = _is_incomplete_run(summary)
     duration_label = (
         f"{summary.duration_ms / 1000.0:.2f}s"
         if summary.duration_ms >= 1000.0
@@ -1924,16 +2800,38 @@ def render_html_bug_reel(summary: FuzzSummary, out_path: Path | str) -> Path:
     )
 
     if total == 0:
-        body_section = (
-            "<section class='clean-state'>"
-            "<h2>All Clear &mdash; 0 Exploits Reproduced</h2>"
-            f"<p>Explored {int(summary.states_explored)} state(s), discovered {int(summary.entry_points_discovered)} "
-            f"interactive entry point(s), and executed {int(summary.actions_executed)} deterministic action(s) "
-            f"with seed <code>{_esc(summary.seed)}</code>.</p>"
-            "</section>"
-        )
+        if is_incomplete:
+            body_section = (
+                "<section class='incomplete-state' role='status'>"
+                "<h2>Incomplete Run (0 findings observed before budget/errors — coverage incomplete)</h2>"
+                f"<p>Execution status: <code>{_esc(summary.execution_status)}</code> &middot; "
+                f"Failed actions: <code>{int(summary.actions_failed)}</code> &middot; "
+                f"Explored {int(summary.states_explored)} state(s), discovered {int(summary.entry_points_discovered)} "
+                f"interactive entry point(s), and executed {int(summary.actions_executed)} action(s) "
+                f"with seed <code>{_esc(summary.seed)}</code>.</p>"
+                "</section>"
+            )
+        else:
+            body_section = (
+                "<section class='clean-state' role='status'>"
+                "<h2>All Clear &mdash; 0 Reproducible Browser Findings</h2>"
+                f"<p>Completed exploration of {int(summary.states_explored)} state(s), discovered {int(summary.entry_points_discovered)} "
+                f"interactive entry point(s), and executed {int(summary.actions_executed)} deterministic action(s) "
+                f"with 0 failed actions (seed <code>{_esc(summary.seed)}</code>).</p>"
+                "</section>"
+            )
     else:
+        incomplete_banner = (
+            "<section class='incomplete-banner' role='status'>"
+            f"<strong>Incomplete Run:</strong> execution status <code>{_esc(summary.execution_status)}</code>, "
+            f"failed actions <code>{int(summary.actions_failed)}</code> — coverage incomplete."
+            "</section>"
+            if is_incomplete
+            else ""
+        )
         body_section = (
+            f"{incomplete_banner}"
+            "<h2 class='section-eyebrow'>Reproducible Browser Findings</h2>"
             "<section class='filter-bar' aria-label='Filter findings'>"
             "<div class='filter-groups'>"
             "<div class='filter-group'>"
@@ -1953,37 +2851,50 @@ def render_html_bug_reel(summary: FuzzSummary, out_path: Path | str) -> Path:
             f"<section class='reel'>{cards_html}</section>"
         )
 
+    status_pill_cls = "meta-pill is-warn" if is_incomplete else "meta-pill"
+    status_text = (
+        f"{summary.execution_status} ({int(summary.actions_failed)} failed)"
+        if int(summary.actions_failed) > 0
+        else str(summary.execution_status)
+    )
+    failed_sub = (
+        f"<div class='metric-sub'>{int(summary.actions_failed)} failed</div>"
+        if int(summary.actions_failed) > 0
+        else ""
+    )
+
     doc = (
         "<!doctype html>\n"
         "<html lang='en'>\n"
         "<head>\n"
         "<meta charset='utf-8' />\n"
         "<meta name='viewport' content='width=device-width, initial-scale=1' />\n"
-        f"<title>PixelCritic Bug Reel &middot; {_esc(summary.target)}</title>\n"
+        f"<title>PixelCritic Regression Report &middot; {_esc(summary.target)}</title>\n"
         f"<style>{_BUG_REEL_CSS}</style>\n"
         "</head>\n"
         "<body>\n"
         "<main class='shell'>\n"
         "<header class='topbar'>\n"
         "<div>\n"
-        "<div class='brand-eyebrow'>PixelCritic Deterministic UI Fuzzer</div>\n"
-        "<h1 class='brand-title'>Visual Bug Reel</h1>\n"
+        "<div class='brand-eyebrow'>PixelCritic Browser Verification</div>\n"
+        "<h1 class='brand-title'>PixelCritic Regression Report</h1>\n"
         "</div>\n"
         "<div class='topbar-meta'>\n"
         f"<span class='meta-pill'>Target <strong>{_esc(summary.target)}</strong></span>\n"
         f"<span class='meta-pill'>Seed <strong>{_esc(summary.seed)}</strong></span>\n"
         f"<span class='meta-pill'>Runtime <strong>{_esc(duration_label)}</strong></span>\n"
         f"<span class='meta-pill'>Viewports <strong>{_esc(', '.join(summary.viewports))}</strong></span>\n"
+        f"<span class='{status_pill_cls}'>Status <strong>{_esc(status_text)}</strong></span>\n"
         "<button type='button' class='theme-btn' data-toggle-theme>Toggle Theme</button>\n"
         "</div>\n"
         "</header>\n"
-        "<section class='metrics' aria-label='Fuzzing summary metrics'>\n"
+        "<section class='metrics' aria-label='Verification summary metrics'>\n"
         f"<div class='metric'><div class='metric-label'>States Explored</div><div class='metric-value'>{int(summary.states_explored)}</div></div>\n"
         f"<div class='metric'><div class='metric-label'>Entry Points</div><div class='metric-value'>{int(summary.entry_points_discovered)}</div></div>\n"
-        f"<div class='metric'><div class='metric-label'>Actions Executed</div><div class='metric-value'>{int(summary.actions_executed)}</div></div>\n"
-        f"<div class='metric is-crit'><div class='metric-label'>Critical Exploits</div><div class='metric-value'>{summary.critical_count}</div></div>\n"
-        f"<div class='metric is-maj'><div class='metric-label'>Major Exploits</div><div class='metric-value'>{summary.major_count}</div></div>\n"
-        f"<div class='metric is-min'><div class='metric-label'>Minor Exploits</div><div class='metric-value'>{summary.minor_count}</div></div>\n"
+        f"<div class='metric'><div class='metric-label'>Actions Executed</div><div class='metric-value'>{int(summary.actions_executed)}</div>{failed_sub}</div>\n"
+        f"<div class='metric is-crit'><div class='metric-label'>Critical Findings</div><div class='metric-value'>{summary.critical_count}</div></div>\n"
+        f"<div class='metric is-maj'><div class='metric-label'>Major Findings</div><div class='metric-value'>{summary.major_count}</div></div>\n"
+        f"<div class='metric is-min'><div class='metric-label'>Minor Findings</div><div class='metric-value'>{summary.minor_count}</div></div>\n"
         "</section>\n"
         f"{body_section}\n"
         "</main>\n"

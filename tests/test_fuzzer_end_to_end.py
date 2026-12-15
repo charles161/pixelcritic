@@ -50,13 +50,29 @@ def test_fuzz_target_is_100pct_deterministic_and_exploits_cartflow_and_shadowkit
     tmp_path: Path,
 ) -> None:
     """Same seed must yield identical fingerprints across repeated runs and export runnable Python repros."""
+    # Safe mode default must skip checkout-form mutations on /app2
+    r_safe = fuzz_target(
+        FuzzConfig(
+            target=local_testbed.url_for("app2"),
+            seed=42,
+            viewports=("desktop",),
+            vectors=("states", "inputs"),
+            time_budget_s=10.0,
+            out_dir=str(tmp_path / "app2_safe"),
+        )
+    )
+    assert r_safe.findings == ()
+
+    # Explicitly opting into local mutations on disposable localhost /app2 unlocks checkout bugs
     r1 = fuzz_target(
         FuzzConfig(
             target=local_testbed.url_for("app2"),
             seed=42,
             viewports=("desktop",),
             vectors=("states", "inputs"),
-            time_budget_s=15.0,
+            safe_mode=False,
+            allow_mutations=True,
+            time_budget_s=20.0,
             out_dir=str(tmp_path / "app2_run1"),
         )
     )
@@ -66,7 +82,9 @@ def test_fuzz_target_is_100pct_deterministic_and_exploits_cartflow_and_shadowkit
             seed=42,
             viewports=("desktop",),
             vectors=("states", "inputs"),
-            time_budget_s=15.0,
+            safe_mode=False,
+            allow_mutations=True,
+            time_budget_s=20.0,
             out_dir=str(tmp_path / "app2_run2"),
         )
     )
@@ -80,6 +98,7 @@ def test_fuzz_target_is_100pct_deterministic_and_exploits_cartflow_and_shadowkit
 
     # Execute an exported Python repro test live against the running testbed and confirm it reproduces (fails)!
     js_finding = next(f for f in r1.findings if f.category == "uncaught_js_exception")
+    assert js_finding.evidence_level == "reproduced"
     assert js_finding.repro_py_path and Path(js_finding.repro_py_path).is_file()
     proc = subprocess.run(
         [sys.executable, js_finding.repro_py_path],
@@ -151,3 +170,164 @@ def test_cli_fuzz_and_mcp_fuzz_app_end_to_end(
         time_budget_s=12.0,
     )
     assert mcp_res["total_findings"] == 0
+
+
+def test_v22_multistep_bfs_reaches_depth2_hidden_bug(tmp_path: Path) -> None:
+    """True stateful BFS (max_depth>=2) must unlock bugs only reachable after 2 sequential clicks."""
+    html_file = tmp_path / "depth2.html"
+    html_file.write_text(
+        """<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Depth 2 Flow</title></head>
+<body style="font-family:sans-serif;padding:24px;">
+  <h1>Wizard</h1>
+  <button id="step1-btn" type="button">Open Step 2</button>
+  <div id="step2-panel" hidden>
+    <p>Step 2 Ready</p>
+    <button id="step2-crash" type="button">Trigger Deep Bug</button>
+  </div>
+  <script>
+    document.getElementById('step1-btn').addEventListener('click', () => {
+      document.getElementById('step2-panel').hidden = false;
+    });
+    document.getElementById('step2-crash').addEventListener('click', () => {
+      throw new Error('Depth2WizardCrash: unreachable at depth 1');
+    });
+  </script>
+</body>
+</html>
+""",
+        encoding="utf-8",
+    )
+    res = fuzz_target(
+        FuzzConfig(
+            target=str(html_file),
+            seed=42,
+            viewports=("desktop",),
+            vectors=("states",),
+            max_depth=3,
+            time_budget_s=15.0,
+            out_dir=str(tmp_path / "depth2_out"),
+        )
+    )
+    assert res.max_depth_reached >= 2
+    js_findings = [f for f in res.findings if f.category == "uncaught_js_exception"]
+    assert js_findings, f"Expected depth-2 JS exception, got: {[f.title for f in res.findings]}"
+    f = js_findings[0]
+    assert "Depth2WizardCrash" in f.summary
+    assert len(f.steps) >= 2
+    assert f.evidence_level == "reproduced"
+    assert f.repro_py_path and Path(f.repro_py_path).is_file()
+    proc = subprocess.run(
+        [sys.executable, f.repro_py_path],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert proc.returncode != 0, "Exported depth-2 Python repro must fail against unpatched page!"
+
+
+def test_v22_external_host_safety_refusal(tmp_path: Path) -> None:
+    """Mutating mode on a non-localhost URL must be refused unless allow_external_host=True."""
+    with pytest.raises(ValueError, match="--allow-external-host"):
+        fuzz_target(
+            FuzzConfig(
+                target="https://example.com",
+                safe_mode=False,
+                allow_mutations=True,
+                allow_external_host=False,
+                out_dir=str(tmp_path / "refused"),
+            )
+        )
+
+
+def test_v22_storage_state_authenticated_session(tmp_path: Path) -> None:
+    """storage_state_path must inject auth cookies so logged-in-only bugs are discovered."""
+    import http.server
+    import socketserver
+    import threading
+
+    class _AuthHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+        def do_GET(self) -> None:
+            cookie = self.headers.get("Cookie", "")
+            if "pc_session=gold_token" in cookie:
+                body = (
+                    "<!DOCTYPE html><html lang='en'><head><meta charset='utf-8'><title>Member Area</title></head>"
+                    "<body style='font-family:sans-serif;padding:24px;'>"
+                    "<h1>Authenticated Member Console</h1>"
+                    "<button id='member-crash' type='button'>Inspect Billing Ledger</button>"
+                    "<script>document.getElementById('member-crash').addEventListener('click',()=>{"
+                    "throw new Error('AuthOnlyLedgerCrash: requires valid cookie');});</script>"
+                    "</body></html>"
+                )
+            else:
+                body = (
+                    "<!DOCTYPE html><html lang='en'><head><meta charset='utf-8'><title>Login</title></head>"
+                    "<body style='font-family:sans-serif;padding:24px;'><h1>Please Sign In</h1></body></html>"
+                )
+            data = body.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+    with socketserver.TCPServer(("127.0.0.1", 0), _AuthHandler) as httpd:
+        port = httpd.server_address[1]
+        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+        try:
+            url = f"http://127.0.0.1:{port}/"
+            unauth = fuzz_target(
+                FuzzConfig(
+                    target=url,
+                    seed=42,
+                    viewports=("desktop",),
+                    vectors=("states",),
+                    time_budget_s=10.0,
+                    out_dir=str(tmp_path / "unauth_out"),
+                )
+            )
+            assert unauth.findings == ()
+
+            storage_path = tmp_path / "storage_state.json"
+            storage_path.write_text(
+                json.dumps(
+                    {
+                        "cookies": [
+                            {
+                                "name": "pc_session",
+                                "value": "gold_token",
+                                "domain": "127.0.0.1",
+                                "path": "/",
+                                "expires": -1,
+                                "httpOnly": False,
+                                "secure": False,
+                                "sameSite": "Lax",
+                            }
+                        ],
+                        "origins": [],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            authed = fuzz_target(
+                FuzzConfig(
+                    target=url,
+                    seed=42,
+                    viewports=("desktop",),
+                    vectors=("states",),
+                    storage_state_path=str(storage_path),
+                    time_budget_s=15.0,
+                    out_dir=str(tmp_path / "authed_out"),
+                )
+            )
+            js_findings = [f for f in authed.findings if f.category == "uncaught_js_exception"]
+            assert js_findings, "Authenticated session must reach AuthOnlyLedgerCrash"
+            assert "AuthOnlyLedgerCrash" in js_findings[0].summary
+            assert js_findings[0].evidence_level == "reproduced"
+        finally:
+            httpd.shutdown()

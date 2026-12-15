@@ -21,7 +21,9 @@ from playwright.sync_api import Page
 from pixelcritic.fuzzer.types import (
     ActionStep,
     BugCategory,
+    EvidenceLevel,
     ExploitFinding,
+    FindingClassification,
     NetworkChaosProfile,
     Severity,
 )
@@ -35,10 +37,25 @@ from pixelcritic.runtime.baseline import (
 )
 
 CHAOS_HEADER_NAME = "X-PixelCritic-Chaos"
+SAFE_MODE_BLOCKED_HEADER_NAME = "X-PixelCritic-SafeMode-Blocked"
 XSS_CANARY_ATTR = "data-pc-xss-canary"
+MAX_SAMPLE_SELECTORS = 5
 
 _SEVERITY_RANK: dict[str, int] = {"critical": 0, "major": 1, "minor": 2}
 _VALID_SEVERITIES: frozenset[str] = frozenset(_SEVERITY_RANK.keys())
+_EVIDENCE_LEVEL_RANK: dict[str, int] = {
+    "observed": 0,
+    "reproduced": 1,
+    "regression_test_verified": 2,
+}
+_CLASSIFICATION_RANK: dict[str, int] = {
+    "existing_debt": 0,
+    "newly_discovered_state": 1,
+    "stress_induced": 2,
+    "pr_regression": 3,
+}
+_VALID_CLASSIFICATIONS: frozenset[str] = frozenset(_CLASSIFICATION_RANK.keys())
+_STRESS_VECTORS: frozenset[str] = frozenset({"viewports", "dirty_data", "chaos"})
 
 _BROWSER_NET_CONSOLE_RE = re.compile(
     r"^Failed to load resource:\s*(?:the server responded with a status of \d+|net::ERR_[A-Z0-9_]+)",
@@ -46,8 +63,33 @@ _BROWSER_NET_CONSOLE_RE = re.compile(
 )
 _FAVICON_PATH_RE = re.compile(r"(?:^|/)(?:favicon\.(?:ico|png|svg)|apple-touch-icon[^/]*)$", re.I)
 _PC_ID_ATTR_RE = re.compile(r"""\[data-pc-id\s*=\s*['"][^'"]+['"]\]""")
-_COMBINATOR_RE = re.compile(r"\s*([>+~])\s*")
+_COMBINATOR_RE = re.compile(r"\s*(>>|[>+~])\s*")
 _WHITESPACE_RE = re.compile(r"\s+")
+_NTH_PSEUDO_RE = re.compile(r":nth-(?:last-)?(?:of-type|child)\([^)]*\)", re.IGNORECASE)
+_CSS_HEX_ESCAPE_RE = re.compile(r"\\([0-9a-fA-F]{1,6})[ \t\r\n\f]?")
+_CSS_IDENT_STOP_CHARS: frozenset[str] = frozenset(" \t\r\n\f>+~.#:[],()")
+_PURE_DIGITS_RE = re.compile(r"^\d+$")
+_PURE_UUID_OR_HEX_DASH_RE = re.compile(
+    r"^(?=.*\d)[0-9a-fA-F]{6,}(?:-[0-9a-fA-F]{4,})+$"
+)
+_PURE_HEX_HASH_RE = re.compile(r"^(?=.*\d)[0-9a-fA-F]{6,}$")
+_REACT_USE_ID_RE = re.compile(r"^:r[0-9a-zA-Z]+:$", re.IGNORECASE)
+_PREFIX_UUID_OR_HEX_DASH_RE = re.compile(
+    r"^([A-Za-z][A-Za-z0-9_-]*?[-_])((?=.*\d)[0-9a-fA-F]{6,}(?:-[0-9a-fA-F]{4,})+)$"
+)
+_PREFIX_HEX_HASH_RE = re.compile(r"^([A-Za-z][A-Za-z0-9_-]*?[-_])((?=.*\d)[0-9a-fA-F]{6,})$")
+_PREFIX_DELIM_DIGITS_RE = re.compile(r"^([A-Za-z][A-Za-z0-9_-]*?[-_])\d+$")
+_PREFIX_REACT_USE_ID_RE = re.compile(r"^([A-Za-z][A-Za-z0-9_-]*?[-_]):r[0-9a-zA-Z]+:$", re.IGNORECASE)
+_PREFIX_MID_DYNAMIC_RE = re.compile(
+    r"^([A-Za-z][A-Za-z0-9_-]*?[-_])(?:\d{5,}|(?=.*\d)[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4,})+)([-_][A-Za-z][A-Za-z0-9_-]*)$"
+)
+_PREFIX_TRAILING_LONG_DIGITS_RE = re.compile(r"^([A-Za-z][A-Za-z_-]*)\d{4,}$")
+
+_STACK_V8_PAREN_RE = re.compile(r"^\s*at\s+(?:async\s+)?(?P<fn>.+?)\s+\((?P<loc>.+)\)\s*$")
+_STACK_V8_BARE_RE = re.compile(r"^\s*at\s+(?:async\s+)?(?P<loc>.+?)\s*$")
+_STACK_FF_RE = re.compile(r"^\s*(?P<fn>[^@\s]*)@(?P<loc>.+?)\s*$")
+_TRAILING_LINE_COL_RE = re.compile(r":\d+(?::\d+)?$")
+_EMBEDDED_URL_RE = re.compile(r"(https?://[^\s),]+|file://[^\s),]+)")
 _URL_PORT_RE = re.compile(r"(https?://[^/\s:?#]+):\d+")
 _URL_QUERY_RE = re.compile(r"(https?://[^\s?#]+)[?#][^\s)\"']*")
 _LINE_COL_RE = re.compile(r":\d+(?::\d+)?\b")
@@ -148,9 +190,517 @@ def _is_same_origin(page_url: str, target_url: str) -> bool:
         return False
 
 
+def _unescape_css_ident(raw: str) -> str:
+    """Decode CSS backslash escapes (including hex escapes like `\\35 `) inside an identifier."""
+    out: list[str] = []
+    i = 0
+    n = len(raw)
+    while i < n:
+        ch = raw[i]
+        if ch == "\\" and i + 1 < n:
+            m = _CSS_HEX_ESCAPE_RE.match(raw, i)
+            if m:
+                try:
+                    cp = int(m.group(1), 16)
+                    out.append(chr(cp) if 0 < cp <= 0x10FFFF else "")
+                except ValueError:
+                    out.append(m.group(1))
+                i = m.end()
+                continue
+            out.append(raw[i + 1])
+            i += 2
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _classify_dynamic_id(id_val: str) -> tuple[str, str | None, str | None]:
+    """Classify an unescaped DOM id as ``pure_dynamic``, ``prefixed_dynamic``, or ``static``."""
+    val = id_val.strip()
+    if not val:
+        return ("static", None, None)
+    if (
+        _PURE_DIGITS_RE.match(val)
+        or _PURE_UUID_OR_HEX_DASH_RE.match(val)
+        or _PURE_HEX_HASH_RE.match(val)
+        or _REACT_USE_ID_RE.match(val)
+    ):
+        return ("pure_dynamic", None, None)
+
+    for rx in (
+        _PREFIX_UUID_OR_HEX_DASH_RE,
+        _PREFIX_HEX_HASH_RE,
+        _PREFIX_DELIM_DIGITS_RE,
+        _PREFIX_REACT_USE_ID_RE,
+        _PREFIX_TRAILING_LONG_DIGITS_RE,
+    ):
+        m = rx.match(val)
+        if m:
+            return ("prefixed_dynamic", m.group(1), None)
+
+    m_mid = _PREFIX_MID_DYNAMIC_RE.match(val)
+    if m_mid:
+        return ("prefixed_dynamic", m_mid.group(1), m_mid.group(2))
+
+    return ("static", None, None)
+
+
+def _split_top_level_selector_list(sel: str) -> list[str]:
+    """Split a CSS selector list on top-level commas, respecting quotes/brackets/parens/escapes."""
+    parts: list[str] = []
+    buf: list[str] = []
+    bracket_depth = 0
+    paren_depth = 0
+    quote: str | None = None
+    i = 0
+    n = len(sel)
+    while i < n:
+        ch = sel[i]
+        if ch == "\\" and i + 1 < n:
+            m = _CSS_HEX_ESCAPE_RE.match(sel, i)
+            if m:
+                buf.append(m.group(0))
+                i = m.end()
+            else:
+                buf.append(sel[i : i + 2])
+                i += 2
+            continue
+        if quote is not None:
+            buf.append(ch)
+            if ch == quote:
+                quote = None
+            i += 1
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == "[":
+            bracket_depth += 1
+        elif ch == "]" and bracket_depth > 0:
+            bracket_depth -= 1
+        elif ch == "(":
+            paren_depth += 1
+        elif ch == ")" and paren_depth > 0:
+            paren_depth -= 1
+        elif ch == "," and bracket_depth == 0 and paren_depth == 0:
+            part = "".join(buf).strip()
+            if part:
+                parts.append(part)
+            buf = []
+            i += 1
+            continue
+        buf.append(ch)
+        i += 1
+    tail = "".join(buf).strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+def _parse_selector_tokens(sel: str) -> list[tuple[str, str]]:
+    """Split one complex selector into ``('seg', text)`` and ``('comb', op)`` tokens."""
+    tokens: list[tuple[str, str]] = []
+    buf: list[str] = []
+    bracket_depth = 0
+    paren_depth = 0
+    quote: str | None = None
+    i = 0
+    n = len(sel)
+
+    def _flush_seg() -> None:
+        if buf:
+            text = "".join(buf).strip()
+            if text:
+                tokens.append(("seg", text))
+            buf.clear()
+
+    while i < n:
+        ch = sel[i]
+        if ch == "\\" and i + 1 < n:
+            m = _CSS_HEX_ESCAPE_RE.match(sel, i)
+            if m:
+                buf.append(m.group(0))
+                i = m.end()
+            else:
+                buf.append(sel[i : i + 2])
+                i += 2
+            continue
+        if quote is not None:
+            buf.append(ch)
+            if ch == quote:
+                quote = None
+            i += 1
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == "[":
+            bracket_depth += 1
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == "]" and bracket_depth > 0:
+            bracket_depth -= 1
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == "(":
+            paren_depth += 1
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == ")" and paren_depth > 0:
+            paren_depth -= 1
+            buf.append(ch)
+            i += 1
+            continue
+
+        if bracket_depth == 0 and paren_depth == 0:
+            if ch in (">", "+", "~"):
+                _flush_seg()
+                op = ">>" if ch == ">" and i + 1 < n and sel[i + 1] == ">" else ch
+                i += len(op)
+                while i < n and sel[i].isspace():
+                    i += 1
+                if tokens and tokens[-1][0] == "comb":
+                    tokens[-1] = ("comb", op)
+                elif tokens:
+                    tokens.append(("comb", op))
+                continue
+            if ch.isspace():
+                _flush_seg()
+                while i < n and sel[i].isspace():
+                    i += 1
+                if i < n and sel[i] not in (">", "+", "~"):
+                    if tokens and tokens[-1][0] == "seg":
+                        tokens.append(("comb", " "))
+                continue
+
+        buf.append(ch)
+        i += 1
+
+    _flush_seg()
+    if tokens and tokens[-1][0] == "comb":
+        tokens.pop()
+    return tokens
+
+
+def _normalize_selector_segment(seg: str) -> tuple[str, bool]:
+    """Normalize one compound CSS segment; returns ``(normalized_seg, had_pure_dynamic_id)``."""
+    cleaned = _PC_ID_ATTR_RE.sub("", seg)
+    cleaned = _NTH_PSEUDO_RE.sub("", cleaned).strip()
+    if not cleaned:
+        return ("", False)
+
+    out: list[str] = []
+    had_pure_dynamic = False
+    bracket_depth = 0
+    paren_depth = 0
+    quote: str | None = None
+    i = 0
+    n = len(cleaned)
+    while i < n:
+        ch = cleaned[i]
+        if ch == "\\" and i + 1 < n:
+            m = _CSS_HEX_ESCAPE_RE.match(cleaned, i)
+            if m:
+                out.append(m.group(0))
+                i = m.end()
+            else:
+                out.append(cleaned[i : i + 2])
+                i += 2
+            continue
+        if quote is not None:
+            out.append(ch)
+            if ch == quote:
+                quote = None
+            i += 1
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            out.append(ch)
+            i += 1
+            continue
+        if ch == "[":
+            bracket_depth += 1
+            out.append(ch)
+            i += 1
+            continue
+        if ch == "]" and bracket_depth > 0:
+            bracket_depth -= 1
+            out.append(ch)
+            i += 1
+            continue
+        if ch == "(":
+            paren_depth += 1
+            out.append(ch)
+            i += 1
+            continue
+        if ch == ")" and paren_depth > 0:
+            paren_depth -= 1
+            out.append(ch)
+            i += 1
+            continue
+
+        if ch == "#" and bracket_depth == 0 and paren_depth == 0:
+            start = i
+            j = i + 1
+            while j < n:
+                cj = cleaned[j]
+                if cj == "\\" and j + 1 < n:
+                    m = _CSS_HEX_ESCAPE_RE.match(cleaned, j)
+                    if m:
+                        j = m.end()
+                    else:
+                        j += 2
+                    continue
+                if cj in _CSS_IDENT_STOP_CHARS:
+                    break
+                j += 1
+            raw_ident = cleaned[start + 1 : j]
+            unescaped = _unescape_css_ident(raw_ident)
+            kind, prefix, suffix = _classify_dynamic_id(unescaped)
+            if kind == "pure_dynamic":
+                had_pure_dynamic = True
+            elif kind == "prefixed_dynamic" and prefix:
+                esc_prefix = prefix.replace("\\", "\\\\").replace('"', '\\"')
+                prior = "".join(out)
+                lead = "*" if not prior else ""
+                attr = f'{lead}[id^="{esc_prefix}"]'
+                if suffix:
+                    esc_suffix = suffix.replace("\\", "\\\\").replace('"', '\\"')
+                    attr += f'[id$="{esc_suffix}"]'
+                out.append(attr)
+            else:
+                out.append(cleaned[start:j])
+            i = j
+            continue
+
+        out.append(ch)
+        i += 1
+
+    return ("".join(out).strip(), had_pure_dynamic)
+
+
+def _normalize_single_complex_selector(sel: str) -> str:
+    tokens = _parse_selector_tokens(sel)
+    if not tokens:
+        return ""
+
+    rebuilt: list[tuple[str, str, bool]] = []
+    any_pure_dynamic = False
+    for kind, text in tokens:
+        if kind == "comb":
+            rebuilt.append(("comb", text, False))
+        else:
+            norm_seg, had_pure = _normalize_selector_segment(text)
+            if had_pure:
+                any_pure_dynamic = True
+            rebuilt.append(("seg", norm_seg, had_pure))
+
+    # Drop leading bare dynamic-ID anchors (e.g., `#\35 0903220 > td > span.rank` -> `td > span.rank`).
+    while rebuilt and rebuilt[0][0] == "seg" and rebuilt[0][1] == "" and rebuilt[0][2]:
+        rebuilt.pop(0)
+        if rebuilt and rebuilt[0][0] == "comb":
+            rebuilt.pop(0)
+
+    if not rebuilt:
+        return "*[id]" if any_pure_dynamic else ""
+
+    parts: list[str] = []
+    for kind, text, _had_pure in rebuilt:
+        if kind == "comb":
+            parts.append(" " if text == " " else f" {text} ")
+        else:
+            parts.append(text if text else "*")
+    return _WHITESPACE_RE.sub(" ", "".join(parts)).strip()
+
+
+def normalize_component_group(selector: str) -> str:
+    """Normalize a concrete CSS selector into a stable component-family group selector.
+
+    Strips dynamic numeric/UUID/hex/React IDs and positional `:nth-of-type` / `:nth-child`
+    indices so repeated rows/cards collapse into one root-cause component family.
+    """
+    raw = str(selector or "").strip()
+    if not raw:
+        return ""
+    stripped = _PC_ID_ATTR_RE.sub("", raw).strip()
+    if stripped:
+        raw = stripped
+    complex_selectors = _split_top_level_selector_list(raw)
+    if not complex_selectors:
+        return ""
+    normalized = [
+        norm for part in complex_selectors if (norm := _normalize_single_complex_selector(part))
+    ]
+    return ", ".join(dict.fromkeys(normalized))
+
+
+def _normalize_stack_location(raw_loc: str) -> str:
+    loc = str(raw_loc or "").strip()
+    if not loc:
+        return ""
+    # Unwrap nested `eval at foo (http://...:10:5), <anonymous>:1:1` to the inner script URL.
+    if "eval at " in loc:
+        m_url = _EMBEDDED_URL_RE.search(loc)
+        if m_url:
+            loc = m_url.group(1)
+    loc = _TRAILING_LINE_COL_RE.sub("", loc).strip()
+    low = loc.lower()
+    if low in ("<anonymous>", "anonymous", "native", "[native code]"):
+        return "<anonymous>"
+    if low.startswith(("http://", "https://")):
+        try:
+            parsed = urlparse(loc)
+            path = (parsed.path or "/").strip()
+            return path.lower()
+        except Exception:
+            return loc.lower()
+    if low.startswith("file://"):
+        try:
+            parsed = urlparse(loc)
+            name = Path(parsed.path).name
+            return (name or parsed.path).lower()
+        except Exception:
+            return loc.lower()
+    # Strip query/fragment on relative paths
+    loc = loc.split("?", 1)[0].split("#", 1)[0].strip()
+    return loc.lower()
+
+
+def _normalize_stack_function(raw_fn: str) -> str:
+    fn = str(raw_fn or "").strip()
+    if not fn:
+        return ""
+    fn = re.sub(r"^(?:async|new)\s+", "", fn).strip()
+    fn = _WHITESPACE_RE.sub(" ", fn).lower()
+    if fn in ("<anonymous>", "anonymous", "eval"):
+        return ""
+    return fn[:80]
+
+
+def _extract_primary_stack_frame(raw: str) -> str:
+    """Extract normalized first meaningful ``function@script_path`` from a JS stack trace."""
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    lines = text.splitlines()
+    if len(lines) < 2:
+        return ""
+
+    parsed_frames: list[tuple[str, str]] = []
+    for line in lines[1:]:
+        s = line.strip()
+        if not s:
+            continue
+        fn_raw = ""
+        loc_raw = ""
+        m = _STACK_V8_PAREN_RE.match(line)
+        if m:
+            fn_raw = m.group("fn")
+            loc_raw = m.group("loc")
+        else:
+            m_ff = _STACK_FF_RE.match(line)
+            if m_ff and (
+                "://" in m_ff.group("loc")
+                or ":" in m_ff.group("loc")
+                or m_ff.group("loc").endswith(".js")
+            ):
+                fn_raw = m_ff.group("fn")
+                loc_raw = m_ff.group("loc")
+            else:
+                m_bare = _STACK_V8_BARE_RE.match(line)
+                if m_bare:
+                    loc_raw = m_bare.group("loc")
+                else:
+                    continue
+        norm_fn = _normalize_stack_function(fn_raw)
+        norm_loc = _normalize_stack_location(loc_raw)
+        if norm_fn or norm_loc:
+            parsed_frames.append((norm_fn, norm_loc))
+
+    if not parsed_frames:
+        return ""
+
+    # Prefer the first frame pointing to a concrete script path (skips builtin Array.map (<anonymous>)).
+    chosen_fn = ""
+    chosen_loc = ""
+    for fn, loc in parsed_frames:
+        if loc and loc != "<anonymous>":
+            chosen_fn, chosen_loc = fn, loc
+            break
+    if not chosen_loc:
+        for fn, loc in parsed_frames:
+            if fn:
+                chosen_fn, chosen_loc = fn, loc
+                break
+    if not chosen_fn and not chosen_loc:
+        return ""
+    if chosen_fn and chosen_loc:
+        return f"{chosen_fn}@{chosen_loc}"
+    return chosen_loc or chosen_fn
+
+
+def classify_finding_vector(
+    vector: str,
+    classification: FindingClassification | None = None,
+) -> FindingClassification:
+    """Resolve honest 4-way finding classification from vector or explicit override."""
+    if classification is not None:
+        norm = str(classification).strip().lower()
+        if norm not in _VALID_CLASSIFICATIONS:
+            raise ValueError(
+                f"Unsupported finding classification {classification!r}; "
+                f"expected one of {sorted(_VALID_CLASSIFICATIONS)}"
+            )
+        return norm  # type: ignore[return-value]
+    vec = str(vector or "").strip().lower()
+    if vec in _STRESS_VECTORS:
+        return "stress_induced"
+    return "newly_discovered_state"
+
+
+def _merge_sample_selectors(
+    *groups: Sequence[str],
+    limit: int = MAX_SAMPLE_SELECTORS,
+) -> tuple[str, ...]:
+    merged: list[str] = []
+    seen: set[str] = set()
+    for group in groups:
+        for raw_sel in group:
+            sel = str(raw_sel or "").strip()
+            if sel and sel not in seen:
+                seen.add(sel)
+                merged.append(sel)
+                if len(merged) >= limit:
+                    return tuple(merged)
+    return tuple(merged)
+
+
 def _format_page_error(err: Any) -> str:
     name = str(getattr(err, "name", "") or "").strip()
     message = str(getattr(err, "message", "") or str(err) or "").strip()
+    stack = str(getattr(err, "stack", "") or "").strip()
+    if stack:
+        stack_lines = [line.rstrip() for line in stack.splitlines() if line.strip()]
+        if stack_lines:
+            first = stack_lines[0].strip()
+            if name and not first.startswith(f"{name}:") and name not in first:
+                stack_lines[0] = f"{name}: {first}"
+            if message and message.splitlines()[0].strip() not in stack_lines[0]:
+                header = (
+                    f"{name}: {message}"
+                    if name and not message.startswith(f"{name}:")
+                    else message
+                )
+                return "\n".join([header, *stack_lines])
+            return "\n".join(stack_lines)
     if not message:
         return name or "Uncaught page error"
     first_line = message.splitlines()[0].strip()
@@ -207,17 +757,40 @@ def make_exploit_fingerprint(
     viewport: str,
     visual_category: str = "",
 ) -> str:
-    """Compute a stable 40-char SHA-1 fingerprint stripping volatile line/col & address noise."""
+    """Compute a stable 40-char SHA-1 fingerprint stripping volatile line/col & address noise.
+
+    - ``visual_regression`` and ``broken_asset_404`` group by normalized ``component_group``
+      so repeated dynamic rows/cards collapse into a single root-cause finding.
+    - ``uncaught_js_exception`` preserves the normalized error message plus the first
+      meaningful script filename/function (without volatile line:col or localhost ports) so
+      identical crashes deduplicate while distinct components stay separate.
+    """
     cat = str(category or "").strip().lower()
     vis = str(visual_category or "").strip().lower()
     vp = str(viewport or "desktop").strip().lower()
-    # Runtime JS exceptions and console errors are identical root causes regardless of which
-    # button happened to trigger them, so deduplicate by (category, error_signature, viewport).
-    norm_sel = (
-        ""
-        if cat in ("uncaught_js_exception", "console_error")
-        else _canonicalize_selector(selector)
-    )
+
+    if cat == "visual_regression":
+        comp_group = normalize_component_group(selector)
+        effective_vis = vis or _normalize_error_signature(error_signature)
+        canonical = f"{cat}|{effective_vis}|{vp}|{comp_group}"
+        return hashlib.sha1(canonical.encode("utf-8")).hexdigest()
+
+    if cat == "broken_asset_404":
+        comp_group = normalize_component_group(selector)
+        if comp_group:
+            canonical = f"{cat}|{vis}|{vp}|{comp_group}"
+        else:
+            canonical = f"{cat}|{vis}|{vp}||{_normalize_error_signature(error_signature)}"
+        return hashlib.sha1(canonical.encode("utf-8")).hexdigest()
+
+    if cat == "uncaught_js_exception":
+        norm_msg = _normalize_error_signature(error_signature)
+        frame_sig = _extract_primary_stack_frame(error_signature)
+        norm_sig = f"{norm_msg}|frame={frame_sig}" if frame_sig else norm_msg
+        canonical = f"{cat}|{vis}|{vp}||{norm_sig}"
+        return hashlib.sha1(canonical.encode("utf-8")).hexdigest()
+
+    norm_sel = "" if cat == "console_error" else _canonicalize_selector(selector)
     norm_sig = _normalize_error_signature(error_signature)
     canonical = f"{cat}|{vis}|{vp}|{norm_sel}|{norm_sig}"
     return hashlib.sha1(canonical.encode("utf-8")).hexdigest()
@@ -231,10 +804,11 @@ def make_finding_id(category: str, fingerprint: str) -> str:
 
 
 class ExploitRegistry:
-    """Deduplicating store for proven exploit findings keeping shortest reproduction traces."""
+    """Deduplicating store for exploit findings keeping synchronized shortest traces & groups."""
 
     def __init__(self) -> None:
         self._by_fingerprint: dict[str, ExploitFinding] = {}
+        self._last_trace_updated: bool = False
 
     def __len__(self) -> int:
         return len(self._by_fingerprint)
@@ -245,23 +819,105 @@ class ExploitRegistry:
     def __iter__(self) -> Iterator[ExploitFinding]:
         return iter(self.all_findings())
 
+    @property
+    def last_trace_updated(self) -> bool:
+        """Whether the most recent ``add``/``add_with_status`` inserted or adopted a shorter trace."""
+        return self._last_trace_updated
+
     def get(self, fingerprint: str) -> ExploitFinding | None:
         return self._by_fingerprint.get(fingerprint)
 
-    def add(self, finding: ExploitFinding) -> ExploitFinding:
-        """Insert or merge a finding by fingerprint, incrementing count & keeping shortest steps."""
+    def add_with_status(self, finding: ExploitFinding) -> tuple[ExploitFinding, bool]:
+        """Insert or merge a finding by fingerprint, returning ``(stored_finding, trace_updated)``.
+
+        ``trace_updated`` is ``True`` when the finding is brand new OR when a shorter step trace
+        was adopted (in which case ``evidence``, ``url``, ``selector``, and artifact paths are
+        synchronized with the new occurrence so screenshots never go stale).
+        """
         fp = finding.fingerprint
         existing = self._by_fingerprint.get(fp)
+        comp_group = finding.component_group or (
+            normalize_component_group(finding.selector) if finding.selector else ""
+        )
+        incoming_samples = _merge_sample_selectors(
+            finding.sample_selectors,
+            (finding.selector,) if finding.selector else (),
+        )
+
         if existing is None:
-            self._by_fingerprint[fp] = finding
-            return finding
+            normalized = replace(
+                finding,
+                component_group=comp_group,
+                sample_selectors=incoming_samples,
+            )
+            self._by_fingerprint[fp] = normalized
+            self._last_trace_updated = True
+            return normalized, True
 
         new_count = existing.occurrence_count + max(1, int(finding.occurrence_count))
+        merged_group = existing.component_group or comp_group
+        merged_samples = _merge_sample_selectors(
+            existing.sample_selectors,
+            (existing.selector,) if existing.selector else (),
+            incoming_samples,
+        )
 
-        # Prefer the shortest non-empty steps trace.
-        best_steps = existing.steps
-        if finding.steps and (not existing.steps or len(finding.steps) < len(existing.steps)):
-            best_steps = finding.steps
+        best_severity: Severity = (
+            finding.severity
+            if _SEVERITY_RANK.get(finding.severity, 9) < _SEVERITY_RANK.get(existing.severity, 9)
+            else existing.severity
+        )
+        best_evidence_level: EvidenceLevel = (
+            finding.evidence_level
+            if _EVIDENCE_LEVEL_RANK.get(finding.evidence_level, 0)
+            > _EVIDENCE_LEVEL_RANK.get(existing.evidence_level, 0)
+            else existing.evidence_level
+        )
+        best_classification: FindingClassification = (
+            finding.classification
+            if _CLASSIFICATION_RANK.get(finding.classification, 0)
+            > _CLASSIFICATION_RANK.get(existing.classification, 0)
+            else existing.classification
+        )
+
+        adopted_shorter_trace = bool(
+            finding.steps and (not existing.steps or len(finding.steps) < len(existing.steps))
+        )
+
+        if adopted_shorter_trace:
+            updated = replace(
+                existing,
+                severity=best_severity,
+                title=finding.title or existing.title,
+                summary=finding.summary or existing.summary,
+                vector=finding.vector or existing.vector,
+                url=finding.url or existing.url,
+                selector=finding.selector or existing.selector,
+                evidence=dict(finding.evidence),
+                steps=finding.steps,
+                minimal_steps=finding.minimal_steps,
+                chaos_profile=finding.chaos_profile,
+                screenshot_path=finding.screenshot_path,
+                repro_py_path=finding.repro_py_path,
+                repro_ts_path=finding.repro_ts_path,
+                source_locations=(
+                    finding.source_locations
+                    if finding.source_locations
+                    else (
+                        existing.source_locations
+                        if finding.selector == existing.selector
+                        else []
+                    )
+                ),
+                occurrence_count=new_count,
+                evidence_level=best_evidence_level,
+                classification=best_classification,
+                component_group=merged_group,
+                sample_selectors=merged_samples,
+            )
+            self._by_fingerprint[fp] = updated
+            self._last_trace_updated = True
+            return updated, True
 
         best_minimal = existing.minimal_steps
         if finding.minimal_steps and (
@@ -269,20 +925,17 @@ class ExploitRegistry:
         ):
             best_minimal = finding.minimal_steps
 
-        best_severity: Severity = (
-            finding.severity
-            if _SEVERITY_RANK.get(finding.severity, 9) < _SEVERITY_RANK.get(existing.severity, 9)
-            else existing.severity
-        )
-
         merged_evidence = dict(existing.evidence)
-        if "bbox_1000" not in merged_evidence and "bbox_1000" in finding.evidence:
+        if (
+            "bbox_1000" not in merged_evidence
+            and "bbox_1000" in finding.evidence
+            and finding.selector == existing.selector
+        ):
             merged_evidence["bbox_1000"] = finding.evidence["bbox_1000"]
 
         updated = replace(
             existing,
             severity=best_severity,
-            steps=best_steps,
             minimal_steps=best_minimal,
             evidence=merged_evidence,
             screenshot_path=existing.screenshot_path or finding.screenshot_path,
@@ -290,9 +943,19 @@ class ExploitRegistry:
             repro_ts_path=existing.repro_ts_path or finding.repro_ts_path,
             source_locations=existing.source_locations or finding.source_locations,
             occurrence_count=new_count,
+            evidence_level=best_evidence_level,
+            classification=best_classification,
+            component_group=merged_group,
+            sample_selectors=merged_samples,
         )
         self._by_fingerprint[fp] = updated
-        return updated
+        self._last_trace_updated = False
+        return updated, False
+
+    def add(self, finding: ExploitFinding) -> ExploitFinding:
+        """Insert or merge a finding by fingerprint, incrementing count & keeping shortest steps."""
+        stored, _ = self.add_with_status(finding)
+        return stored
 
     def add_many(self, findings: Sequence[ExploitFinding]) -> list[ExploitFinding]:
         return [self.add(item) for item in findings]
@@ -356,6 +1019,7 @@ class ActionTelemetry:
     popups_seen: int = 0
     console_error_entries: list[dict[str, Any]] = field(default_factory=list)
     injected_chaos_urls: list[str] = field(default_factory=list)
+    safe_mode_blocked_urls: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -368,6 +1032,7 @@ class ActionTelemetry:
             "popups_seen": int(self.popups_seen),
             "console_error_entries": [dict(x) for x in self.console_error_entries],
             "injected_chaos_urls": list(self.injected_chaos_urls),
+            "safe_mode_blocked_urls": list(self.safe_mode_blocked_urls),
         }
 
     @classmethod
@@ -403,6 +1068,7 @@ class ActionTelemetry:
             popups_seen=int(raw.get("popups_seen", 0) or 0),
             console_error_entries=entries,
             injected_chaos_urls=[str(x) for x in (raw.get("injected_chaos_urls") or [])],
+            safe_mode_blocked_urls=[str(x) for x in (raw.get("safe_mode_blocked_urls") or [])],
         )
 
 
@@ -415,10 +1081,14 @@ class PageTelemetryRecorder:
         *,
         strict_console: bool = False,
         chaos_header: str = CHAOS_HEADER_NAME,
+        safe_mode_blocked_header: str = SAFE_MODE_BLOCKED_HEADER_NAME,
     ) -> None:
         self._page = page
         self._strict_console = bool(strict_console)
         self._chaos_header = str(chaos_header or CHAOS_HEADER_NAME).strip().lower()
+        self._safe_mode_blocked_header = (
+            str(safe_mode_blocked_header or SAFE_MODE_BLOCKED_HEADER_NAME).strip().lower()
+        )
         self._running = False
 
         self._page_errors: list[str] = []
@@ -427,6 +1097,7 @@ class PageTelemetryRecorder:
         self._http_5xx: list[dict[str, Any]] = []
         self._network_failures: list[dict[str, Any]] = []
         self._injected_chaos_urls: set[str] = set()
+        self._safe_mode_blocked_urls: set[str] = set()
         self._requests_started = 0
         self._dialogs_seen = 0
         self._popups_seen = 0
@@ -476,6 +1147,7 @@ class PageTelemetryRecorder:
         self._http_5xx.clear()
         self._network_failures.clear()
         self._injected_chaos_urls.clear()
+        self._safe_mode_blocked_urls.clear()
         self._requests_started = 0
         self._dialogs_seen = 0
         self._popups_seen = 0
@@ -491,6 +1163,7 @@ class PageTelemetryRecorder:
             popups_seen=self._popups_seen,
             console_error_entries=[dict(x) for x in self._console_error_entries],
             injected_chaos_urls=sorted(self._injected_chaos_urls),
+            safe_mode_blocked_urls=sorted(self._safe_mode_blocked_urls),
         )
 
     def drain(self) -> ActionTelemetry:
@@ -516,6 +1189,9 @@ class PageTelemetryRecorder:
                 return
             loc = getattr(msg, "location", None) or {}
             loc_url = str(loc.get("url", "") or "") if isinstance(loc, dict) else ""
+            is_browser_net = _is_browser_network_console_noise(text)
+            if is_browser_net and loc_url and loc_url in self._safe_mode_blocked_urls:
+                return
             if not self._strict_console and _is_benign_favicon_console_error(text, loc_url):
                 return
             self._console_errors.append(text)
@@ -525,7 +1201,7 @@ class PageTelemetryRecorder:
                     "url": loc_url,
                     "line": loc.get("lineNumber") if isinstance(loc, dict) else None,
                     "column": loc.get("columnNumber") if isinstance(loc, dict) else None,
-                    "is_browser_network_error": _is_browser_network_console_noise(text),
+                    "is_browser_network_error": is_browser_net,
                 }
             )
         except Exception:
@@ -540,6 +1216,24 @@ class PageTelemetryRecorder:
         except Exception:
             pass
 
+    def _scrub_safe_mode_blocked_url(self, blocked_url: str) -> None:
+        if not blocked_url:
+            return
+        if self._console_error_entries:
+            kept_entries: list[dict[str, Any]] = []
+            kept_texts: list[str] = []
+            for entry in self._console_error_entries:
+                if entry.get("is_browser_network_error") and entry.get("url") == blocked_url:
+                    continue
+                kept_entries.append(entry)
+                kept_texts.append(str(entry.get("text") or ""))
+            self._console_error_entries = kept_entries
+            self._console_errors = kept_texts
+        if self._network_failures:
+            self._network_failures = [
+                nf for nf in self._network_failures if nf.get("url") != blocked_url
+            ]
+
     def _on_response(self, resp: Any) -> None:
         try:
             status = int(getattr(resp, "status", 0) or 0)
@@ -550,6 +1244,14 @@ class PageTelemetryRecorder:
                 if isinstance(raw_headers, dict)
                 else {}
             )
+            is_safe_mode_blocked = headers.get(
+                self._safe_mode_blocked_header, ""
+            ).strip().lower() in ("1", "true", "yes")
+            if is_safe_mode_blocked:
+                if url:
+                    self._safe_mode_blocked_urls.add(url)
+                    self._scrub_safe_mode_blocked_url(url)
+                return
             is_chaos = headers.get(self._chaos_header, "").strip().lower() in ("1", "true", "yes")
             if is_chaos and url:
                 self._injected_chaos_urls.add(url)
@@ -573,7 +1275,7 @@ class PageTelemetryRecorder:
     def _on_requestfailed(self, req: Any) -> None:
         try:
             url = str(getattr(req, "url", "") or "")
-            if not url or _is_favicon_url(url):
+            if not url or _is_favicon_url(url) or url in self._safe_mode_blocked_urls:
                 return
             failure = getattr(req, "failure", None)
             if isinstance(failure, dict):
@@ -909,8 +1611,14 @@ _CLICK_PROBE_COMMON_JS: str = (
         !owningForm.checkValidity()
     );
 
-    const isAlreadySelectedTab =
-      role === "tab" && el.getAttribute("aria-selected") === "true";
+    const ariaCurrent = (el.getAttribute("aria-current") || "").trim().toLowerCase();
+    const isAlreadyActiveSelection = Boolean(
+      (role === "tab" && el.getAttribute("aria-selected") === "true") ||
+        el.getAttribute("aria-selected") === "true" ||
+        el.getAttribute("aria-pressed") === "true" ||
+        (ariaCurrent && ariaCurrent !== "false") ||
+        (tag === "input" && inputType === "radio" && Boolean(el.checked))
+    );
 
     const isPristineReset = Boolean(
       tag === "button" &&
@@ -938,9 +1646,9 @@ _CLICK_PROBE_COMMON_JS: str = (
     } else if (blockedByFormValidation) {
       eligible = false;
       reason = "blocked_by_form_validation";
-    } else if (isAlreadySelectedTab) {
+    } else if (isAlreadyActiveSelection) {
       eligible = false;
-      reason = "already_selected_tab";
+      reason = "already_active_selection";
     } else if (isPristineReset) {
       eligible = false;
       reason = "pristine_reset_button";
@@ -1346,6 +2054,7 @@ def evaluate_keyboard_a11y_probe(
     vector: str = "a11y",
     steps: Sequence[ActionStep] = (),
     chaos_profile: NetworkChaosProfile | None = None,
+    classification: FindingClassification | None = None,
 ) -> list[ExploitFinding]:
     """Convert plain-dict telemetry from `run_keyboard_a11y_probe()` into ExploitFindings."""
     if not probe_result or not isinstance(probe_result, dict):
@@ -1354,6 +2063,7 @@ def evaluate_keyboard_a11y_probe(
     findings: list[ExploitFinding] = []
     step_tuple = tuple(steps)
     chaos = chaos_profile or NetworkChaosProfile()
+    resolved_classification = classify_finding_vector(vector, classification=classification)
 
     # Check explicit focus trap signals (supports both concise & run_keyboard_a11y_probe() keys).
     focus_trap = bool(
@@ -1410,6 +2120,9 @@ def evaluate_keyboard_a11y_probe(
                 evidence=evidence,
                 steps=step_tuple,
                 chaos_profile=chaos,
+                classification=resolved_classification,
+                component_group=normalize_component_group(trap_sel) if trap_sel else "",
+                sample_selectors=(trap_sel,) if trap_sel else (),
             )
         )
 
@@ -1484,6 +2197,9 @@ def evaluate_keyboard_a11y_probe(
                 evidence=evidence,
                 steps=step_tuple,
                 chaos_profile=chaos,
+                classification=resolved_classification,
+                component_group=normalize_component_group(modal_sel) if modal_sel else "",
+                sample_selectors=(modal_sel,) if modal_sel else (),
             )
         )
 
@@ -1491,8 +2207,105 @@ def evaluate_keyboard_a11y_probe(
 
 
 # ---------------------------------------------------------------------------
-# 5. Differential Visual Regression Detector
+# 5. Differential Visual Regression Detector & Component-Family Baseline Diff
 # ---------------------------------------------------------------------------
+
+
+def capture_component_baseline_keys(
+    baseline: BaselineSnapshot | dict[str, Any] | Sequence[Any] | None,
+) -> frozenset[tuple[str, str]]:
+    """Extract normalized ``(category, component_group)`` keys from a baseline snapshot.
+
+    Enables suppressing pre-existing component-family debt (e.g., ``*[id^="score_"]``,
+    ``td > span.rank``, ``span.sitebit``) across paginated navigation and responsive viewports
+    even when dynamic row IDs or viewport fingerprints change.
+    """
+    if baseline is None:
+        return frozenset()
+
+    items: Sequence[Any]
+    if isinstance(baseline, BaselineSnapshot):
+        items = baseline.entries
+    elif isinstance(baseline, dict):
+        raw_entries = baseline.get("entries")
+        if isinstance(raw_entries, list):
+            items = raw_entries
+        elif isinstance(baseline.get("defects"), list):
+            items = baseline["defects"]
+        else:
+            items = ()
+    else:
+        items = baseline
+
+    keys: set[tuple[str, str]] = set()
+    for item in items:
+        cat = ""
+        sel = ""
+        comp_group = ""
+        if isinstance(item, BaselineEntry):
+            cat = item.category.strip().lower()
+            sel = item.selector
+        elif isinstance(item, ExploitFinding):
+            cat = (item.visual_category or item.category).strip().lower()
+            comp_group = item.component_group.strip()
+            sel = item.selector
+        elif isinstance(item, dict):
+            cat = str(item.get("visual_category") or item.get("category") or "").strip().lower()
+            comp_group = str(item.get("component_group") or "").strip()
+            sel = str(item.get("selector") or item.get("element_signature") or "")
+        elif isinstance(item, (tuple, list)) and len(item) == 2:
+            cat = str(item[0] or "").strip().lower()
+            comp_group = str(item[1] or "").strip()
+        else:
+            continue
+
+        group = comp_group or normalize_component_group(sel)
+        if cat and group:
+            keys.add((cat, group))
+    return frozenset(keys)
+
+
+def filter_baseline_component_debt(
+    findings: Sequence[ExploitFinding],
+    desktop_baseline: (
+        BaselineSnapshot | Collection[tuple[str, str]] | dict[str, Any] | Sequence[Any] | None
+    ),
+) -> list[ExploitFinding]:
+    """Suppress visual/asset findings whose ``(category, component_group)`` already existed in baseline.
+
+    Functional findings (JS crashes, HTTP 5xx, XSS, keyboard traps, etc.) are never suppressed.
+    """
+    if not findings or desktop_baseline is None:
+        return list(findings)
+
+    if isinstance(desktop_baseline, (set, frozenset)):
+        baseline_keys = frozenset(
+            (str(k[0]).strip().lower(), str(k[1]).strip())
+            for k in desktop_baseline
+            if isinstance(k, tuple) and len(k) == 2 and k[0] and k[1]
+        )
+    else:
+        baseline_keys = capture_component_baseline_keys(desktop_baseline)
+
+    if not baseline_keys:
+        return list(findings)
+
+    kept: list[ExploitFinding] = []
+    for finding in findings:
+        if finding.category == "visual_regression":
+            vis_cat = (finding.visual_category or "").strip().lower()
+            comp_group = finding.component_group or normalize_component_group(finding.selector)
+            if vis_cat and comp_group and (vis_cat, comp_group) in baseline_keys:
+                continue
+        elif finding.category == "broken_asset_404":
+            comp_group = finding.component_group or normalize_component_group(finding.selector)
+            if comp_group and (
+                ("broken_or_unmatted_image", comp_group) in baseline_keys
+                or ("broken_asset_404", comp_group) in baseline_keys
+            ):
+                continue
+        kept.append(finding)
+    return kept
 
 
 def capture_visual_baseline(
@@ -1550,6 +2363,8 @@ def detect_differential_visual_exploits(
     chaos_profile: NetworkChaosProfile | None = None,
     extra_selectors: Sequence[str] | None = None,
     ignore_categories: Collection[str] | None = None,
+    classification: FindingClassification | None = None,
+    suppress_baseline_component_debt: bool = True,
 ) -> list[ExploitFinding]:
     """Run deterministic 14-class oracle and emit ONLY newly introduced visual regressions."""
     det_vp = _to_detector_viewport(viewport)
@@ -1573,15 +2388,42 @@ def detect_differential_visual_exploits(
     if candidate_selectors:
         try:
             dom_meta = page.evaluate(
-                """(sels) => {
+                r"""(sels) => {
                     const out = {};
-                    const isModalEl = (el) => {
+                    const isIntentionalOverlayEl = (el) => {
                         if (!el) return false;
                         const role = (el.getAttribute('role') || '').toLowerCase();
-                        return el.tagName === 'DIALOG'
+                        if (
+                            el.tagName === 'DIALOG'
                             || role === 'dialog'
                             || role === 'alertdialog'
-                            || el.getAttribute('aria-modal') === 'true';
+                            || role === 'menu'
+                            || role === 'listbox'
+                            || el.getAttribute('aria-modal') === 'true'
+                        ) {
+                            return true;
+                        }
+                        if (el.matches && (
+                            el.matches('[popover]:popover-open')
+                            || el.matches('details[open] > ul, details[open] > ol, details[open] > div')
+                        )) {
+                            return true;
+                        }
+                        const idCls = ((el.id || '') + ' ' + (typeof el.className === 'string' ? el.className : '')).toLowerCase();
+                        if (/(?:^|[\s_-])(modal|dialog-ux|backdrop-ux|modal-backdrop|drawer-backdrop|dropdown-menu|popover|collapse-inner|offcanvas|slideover|drawer|flyout)(?:$|[\s_-])/i.test(idCls)) {
+                            return true;
+                        }
+                        if (el.classList && el.classList.contains('collapse') && el.classList.contains('show')) {
+                            return true;
+                        }
+                        for (const ch of Array.from(el.children || [])) {
+                            const cRole = (ch.getAttribute('role') || '').toLowerCase();
+                            const cCls = ((ch.id || '') + ' ' + (typeof ch.className === 'string' ? ch.className : '')).toLowerCase();
+                            if (cRole === 'menu' || cRole === 'listbox' || /(?:^|[\s_-])(dropdown-menu|collapse-inner|popover)(?:$|[\s_-])/i.test(cCls)) {
+                                return true;
+                            }
+                        }
+                        return false;
                     };
                     for (const sel of sels) {
                         let node = null;
@@ -1591,7 +2433,7 @@ def detect_differential_visual_exploits(
                             tag: (node.tagName || '').toLowerCase(),
                             is_xss_canary: node.hasAttribute('data-pc-xss-canary')
                                 || Boolean(node.querySelector && node.querySelector('[data-pc-xss-canary="1"]')),
-                            is_modal_occluder: isModalEl(node),
+                            is_modal_occluder: isIntentionalOverlayEl(node),
                         };
                     }
                     return out;
@@ -1633,11 +2475,13 @@ def detect_differential_visual_exploits(
     resolved_url = url or str(getattr(page, "url", "") or "")
     step_tuple = tuple(steps)
     chaos = chaos_profile or NetworkChaosProfile()
-    findings: list[ExploitFinding] = []
+    resolved_classification = classify_finding_vector(vector, classification=classification)
+    grouped_registry = ExploitRegistry()
 
     for defect in diff.new_defects:
         vis_cat = str(defect.get("category") or "").strip().lower()
         sel = str(defect.get("selector") or defect.get("element_signature") or "").strip()
+        comp_group = normalize_component_group(sel)
         sev = _normalize_severity(defect.get("severity"), default="major")
         explanation = str(defect.get("explanation") or f"New visual regression: {vis_cat}").strip()
         bbox = _normalize_bbox_1000(defect.get("bbox_1000"))
@@ -1662,8 +2506,9 @@ def detect_differential_visual_exploits(
         if isinstance(raw_ev, dict) and raw_ev:
             evidence["detector_evidence"] = dict(raw_ev)
 
-        title = f"Visual regression: {vis_cat}" + (f" ({sel})" if sel else "")
-        findings.append(
+        display_target = comp_group or sel
+        title = f"Visual regression: {vis_cat}" + (f" ({display_target})" if display_target else "")
+        grouped_registry.add(
             ExploitFinding(
                 finding_id=make_finding_id(f"visual-{vis_cat}", fp),
                 fingerprint=fp,
@@ -1679,9 +2524,15 @@ def detect_differential_visual_exploits(
                 evidence=evidence,
                 steps=step_tuple,
                 chaos_profile=chaos,
+                classification=resolved_classification,
+                component_group=comp_group,
+                sample_selectors=(sel,) if sel else (),
             )
         )
 
+    findings = list(grouped_registry.all_findings())
+    if suppress_baseline_component_debt and baseline_snapshot is not None:
+        findings = filter_baseline_component_debt(findings, baseline_snapshot)
     return findings
 
 
@@ -1710,8 +2561,9 @@ def evaluate_action_exploits(
     a11y_probe: dict[str, Any] | None = None,
     report_network_failures: bool = False,
     strict_console: bool = False,
+    classification: FindingClassification | None = None,
 ) -> list[ExploitFinding]:
-    """Evaluate telemetry and live DOM probes after an action into proven ExploitFindings."""
+    """Evaluate telemetry and live DOM probes after an action into ExploitFindings."""
     tel = ActionTelemetry.from_raw(telemetry)
     chaos = chaos_profile or NetworkChaosProfile()
     ignore_net = (
@@ -1721,8 +2573,12 @@ def evaluate_action_exploits(
     )
     resolved_url = url or (str(getattr(page, "url", "") or "") if page is not None else "")
     step_tuple = tuple(steps)
+    resolved_classification = classify_finding_vector(vector, classification=classification)
+    sel_group = normalize_component_group(selector) if selector else ""
+    sel_samples = (selector,) if selector else ()
     findings: list[ExploitFinding] = []
     chaos_urls = set(tel.injected_chaos_urls)
+    safe_mode_blocked_urls = set(tel.safe_mode_blocked_urls)
 
     # 1. Uncaught JS exceptions (always critical, NEVER suppressed by chaos mode).
     for err_msg in tel.page_errors:
@@ -1748,6 +2604,9 @@ def evaluate_action_exploits(
                 evidence={"error": err_msg},
                 steps=step_tuple,
                 chaos_profile=chaos,
+                classification=resolved_classification,
+                component_group=sel_group,
+                sample_selectors=sel_samples,
             )
         )
 
@@ -1758,6 +2617,8 @@ def evaluate_action_exploits(
         if resp.get("injected_chaos") is True:
             if resp_url:
                 chaos_urls.add(resp_url)
+            continue
+        if resp_url and resp_url in safe_mode_blocked_urls:
             continue
         if ignore_net:
             continue
@@ -1786,6 +2647,9 @@ def evaluate_action_exploits(
                 evidence=dict(resp),
                 steps=step_tuple,
                 chaos_profile=chaos,
+                classification=resolved_classification,
+                component_group=sel_group,
+                sample_selectors=sel_samples,
             )
         )
 
@@ -1796,7 +2660,7 @@ def evaluate_action_exploits(
     )
     broken_asset_urls = {str(a.get("src") or "") for a in broken_assets if a.get("src")}
 
-    # 3. Real console errors (filtering benign favicon 404 & chaos browser network noise).
+    # 3. Real console errors (filtering benign favicon 404, safe-mode 403, & chaos network noise).
     console_entries = tel.console_error_entries or [
         {
             "text": text,
@@ -1816,6 +2680,8 @@ def evaluate_action_exploits(
             entry.get("is_browser_network_error") or _is_browser_network_console_noise(text)
         )
         if is_browser_net:
+            if loc_url and loc_url in safe_mode_blocked_urls:
+                continue
             if ignore_net or (loc_url and loc_url in chaos_urls):
                 continue
             if loc_url and (loc_url in reported_5xx_urls or loc_url in broken_asset_urls):
@@ -1843,6 +2709,9 @@ def evaluate_action_exploits(
                 evidence=dict(entry),
                 steps=step_tuple,
                 chaos_profile=chaos,
+                classification=resolved_classification,
+                component_group=sel_group,
+                sample_selectors=sel_samples,
             )
         )
 
@@ -1854,7 +2723,7 @@ def evaluate_action_exploits(
             rtype = str(nf.get("resource_type") or "").lower()
             if not nf.get("same_origin", False):
                 continue
-            if nf_url in chaos_urls or rtype not in ("fetch", "xhr"):
+            if nf_url in chaos_urls or nf_url in safe_mode_blocked_urls or rtype not in ("fetch", "xhr"):
                 continue
             if failure in ("net::ERR_ABORTED", "net::ERR_BLOCKED_BY_CLIENT"):
                 continue
@@ -1880,47 +2749,70 @@ def evaluate_action_exploits(
                     evidence=dict(nf),
                     steps=step_tuple,
                     chaos_profile=chaos,
+                    classification=resolved_classification,
+                    component_group=sel_group,
+                    sample_selectors=sel_samples,
                 )
             )
 
-    # 5. Deterministic XSS raw HTML reflection canary.
+    # 5. Deterministic XSS script execution vs unescaped HTML reflection canary.
     if check_xss_canary and page is not None:
         xss = detect_xss_canary(page)
         if xss.get("detected"):
             xss_sel = str(xss.get("selector") or selector)
-            sig = f"xss_canary:{xss_sel}:exec={int(bool(xss.get('script_executed')))}"
+            script_executed = bool(xss.get("script_executed", False))
+            xss_evidence = {**xss, "script_executed": script_executed}
+            sig = f"xss_canary:{xss_sel}:exec={int(script_executed)}"
             fp = make_exploit_fingerprint(
                 category="xss_raw_html_reflection",
                 selector=xss_sel,
                 error_signature=sig,
                 viewport=viewport,
             )
+            if script_executed:
+                xss_severity: Severity = "critical"
+                xss_title = (
+                    f"XSS script execution via raw HTML injection in {xss_sel}"
+                    if xss_sel
+                    else "XSS script execution via raw HTML injection"
+                )
+                xss_summary = (
+                    "Adversarial HTML payload reflected unescaped into live DOM "
+                    "and executed script handler (window.__pc_xss_fired === 1)."
+                )
+            else:
+                xss_severity = "major"
+                xss_title = (
+                    f"Unescaped HTML reflection (no script execution observed) in {xss_sel}"
+                    if xss_sel
+                    else "Unescaped HTML reflection (no script execution observed)"
+                )
+                xss_summary = (
+                    "Adversarial HTML canary node reflected unescaped into live DOM "
+                    "without observed script execution."
+                )
             findings.append(
                 ExploitFinding(
                     finding_id=make_finding_id("xss_raw_html_reflection", fp),
                     fingerprint=fp,
                     category="xss_raw_html_reflection",
-                    severity="critical",
-                    title=(
-                        f"Raw HTML/XSS reflection in {xss_sel}"
-                        if xss_sel
-                        else "Raw HTML/XSS reflection detected"
-                    ),
-                    summary=(
-                        "Adversarial HTML payload reflected unescaped into live DOM"
-                        + (" and executed script handler." if xss.get("script_executed") else ".")
-                    ),
+                    severity=xss_severity,
+                    title=xss_title,
+                    summary=xss_summary,
                     vector=vector,
                     viewport=viewport,
                     url=resolved_url,
                     selector=xss_sel,
-                    evidence=xss,
+                    evidence=xss_evidence,
                     steps=step_tuple,
                     chaos_profile=chaos,
+                    classification=resolved_classification,
+                    component_group=normalize_component_group(xss_sel) if xss_sel else "",
+                    sample_selectors=(xss_sel,) if xss_sel else (),
                 )
             )
 
-    # 6. Confirmed dead click (suppressed if the click threw an uncaught JS crash).
+    # 6. Suspected ineffective control (advisory minor; suppressed if click threw a JS crash).
     if (
         click_probe
         and isinstance(click_probe, dict)
@@ -1940,15 +2832,16 @@ def evaluate_action_exploits(
                 finding_id=make_finding_id("dead_click_no_effect", fp),
                 fingerprint=fp,
                 category="dead_click_no_effect",
-                severity="major",
+                severity="minor",
                 title=(
-                    f"Dead control (no effect on click): {dead_sel}"
+                    f"Suspected ineffective control (no observable effect): {dead_sel}"
                     if dead_sel
-                    else "Dead control (no effect on click)"
+                    else "Suspected ineffective control (no observable effect)"
                 ),
                 summary=(
-                    f"Clicking enabled control {dead_sel or '(button)'} produced zero DOM, URL, "
-                    "ARIA, focus, network, or scroll changes."
+                    f"Clicking enabled control {dead_sel or '(button)'} produced no immediately "
+                    "observable DOM, URL, ARIA, focus, network, or scroll change (advisory: "
+                    "control may trigger clipboard, download, storage, or delayed side effects)."
                 ),
                 vector=vector,
                 viewport=viewport,
@@ -1957,6 +2850,9 @@ def evaluate_action_exploits(
                 evidence=dict(click_probe),
                 steps=step_tuple,
                 chaos_profile=chaos,
+                classification=resolved_classification,
+                component_group=normalize_component_group(dead_sel) if dead_sel else "",
+                sample_selectors=(dead_sel,) if dead_sel else (),
             )
         )
 
@@ -1970,28 +2866,41 @@ def evaluate_action_exploits(
                 vector=vector,
                 steps=step_tuple,
                 chaos_profile=chaos,
+                classification=resolved_classification,
             )
         )
 
-    # 8. Visible broken assets (excluding offscreen lazy-loaded images).
+    # 8. Visible unavailable images (excluding offscreen lazy-loaded images; grouped by component).
     if broken_assets:
+        asset_registry = ExploitRegistry()
         for asset in broken_assets:
             asset_sel = str(asset.get("selector") or "")
             asset_src = str(asset.get("src") or "")
+            comp_group = normalize_component_group(asset_sel)
+            src_display = (
+                (asset_src[:117] + "...") if len(asset_src) > 120 else asset_src
+            ) or asset_sel
             fp = make_exploit_fingerprint(
                 category="broken_asset_404",
                 selector=asset_sel,
                 error_signature=asset_src,
                 viewport=viewport,
             )
-            findings.append(
+            asset_registry.add(
                 ExploitFinding(
                     finding_id=make_finding_id("broken_asset_404", fp),
                     fingerprint=fp,
                     category="broken_asset_404",
                     severity="major",
-                    title=f"Broken image asset ({asset_sel or asset_src[:64]})",
-                    summary=f"Visible <img> {asset_sel} failed to load (naturalWidth=0, src={asset_src}).",
+                    title=(
+                        f"Unavailable image (naturalWidth=0): {src_display}"
+                        if src_display
+                        else "Unavailable image (naturalWidth=0)"
+                    ),
+                    summary=(
+                        f"Visible <img> {asset_sel} decoded with naturalWidth=0 "
+                        f"(src={asset_src}); image resource was unavailable."
+                    ),
                     vector=vector,
                     viewport=viewport,
                     url=resolved_url,
@@ -1999,8 +2908,12 @@ def evaluate_action_exploits(
                     evidence=asset,
                     steps=step_tuple,
                     chaos_profile=chaos,
+                    classification=resolved_classification,
+                    component_group=comp_group,
+                    sample_selectors=(asset_sel,) if asset_sel else (),
                 )
             )
+        findings.extend(asset_registry.all_findings())
 
     # 9. Differential visual regressions against initial baseline.
     if check_visual_regression and page is not None:
@@ -2014,6 +2927,7 @@ def evaluate_action_exploits(
                 url=resolved_url,
                 steps=step_tuple,
                 chaos_profile=chaos,
+                classification=resolved_classification,
             )
         )
 
@@ -2153,22 +3067,29 @@ def capture_exploit_screenshot(
 
 __all__ = [
     "CHAOS_HEADER_NAME",
+    "MAX_SAMPLE_SELECTORS",
+    "SAFE_MODE_BLOCKED_HEADER_NAME",
     "XSS_CANARY_ATTR",
     "ActionTelemetry",
     "BugCategory",
     "ExploitRegistry",
+    "FindingClassification",
     "PageTelemetryRecorder",
     "capture_click_probe_state",
+    "capture_component_baseline_keys",
     "capture_exploit_screenshot",
     "capture_visual_baseline",
+    "classify_finding_vector",
     "detect_broken_assets",
     "detect_differential_visual_exploits",
     "detect_xss_canary",
     "evaluate_action_exploits",
     "evaluate_click_effect",
     "evaluate_keyboard_a11y_probe",
+    "filter_baseline_component_debt",
     "make_exploit_fingerprint",
     "make_finding_id",
+    "normalize_component_group",
     "probe_dead_click",
     "read_click_probe_state",
 ]
