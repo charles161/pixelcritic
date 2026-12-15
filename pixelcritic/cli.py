@@ -316,6 +316,83 @@ def _cmd_mcp(_args: argparse.Namespace) -> int:
     return 0
 
 
+def _should_fail_fuzz(summary: Any, fail_on: str) -> bool:
+    policy = fail_on.strip().lower()
+    if policy == "none":
+        return False
+    if policy == "critical":
+        return int(summary.critical_count) > 0
+    if policy == "major":
+        return (int(summary.critical_count) + int(summary.major_count)) > 0
+    if policy == "any":
+        return len(summary.findings) > 0
+    raise ValueError(f"Unsupported --fail-on value {fail_on!r}")
+
+
+def _format_human_fuzz_report(summary: Any) -> str:
+    lines: list[str] = [
+        f"PixelCritic Fuzz [{len(summary.findings)} EXPLOITED] - {summary.target}",
+        f"Seed: {summary.seed} | States: {summary.states_explored} | "
+        f"Entry Points: {summary.entry_points_discovered} | Actions: {summary.actions_executed} | "
+        f"Time: {summary.duration_ms / 1000.0:.2f}s",
+        f"Severity: critical={summary.critical_count} | major={summary.major_count} | minor={summary.minor_count}",
+    ]
+    for f in summary.findings:
+        vis = f"/{f.visual_category}" if f.visual_category else ""
+        lines.append(
+            f"\n- {f.finding_id} [{f.severity.upper()}] {f.category}{vis} "
+            f"(vector={f.vector}, viewport={f.viewport}, hits={f.occurrence_count})"
+        )
+        lines.append(f"  {f.title}")
+        if f.selector:
+            lines.append(f"  Selector: {f.selector}")
+        steps_used = f.minimal_steps or f.steps
+        if steps_used:
+            step_desc = " -> ".join(
+                f"{s.kind}({s.selector or s.value})" for s in steps_used[:6]
+            )
+            lines.append(f"  Minimal steps: {step_desc}")
+        if f.repro_py_path:
+            lines.append(f"  Repro (Py): {f.repro_py_path}")
+        if f.repro_ts_path:
+            lines.append(f"  Repro (TS): {f.repro_ts_path}")
+    if summary.report_html_path:
+        lines.append(f"\nVisual Bug Reel: {summary.report_html_path}")
+    if summary.summary_md_path:
+        lines.append(f"Agent Brief:     {summary.summary_md_path}")
+    return "\n".join(lines) + "\n"
+
+
+def _cmd_fuzz(args: argparse.Namespace) -> int:
+    from pixelcritic.fuzzer.runner import fuzz_target
+
+    vp_list = [v.strip() for v in str(args.viewports).split(",") if v.strip()]
+    vec_list = [v.strip() for v in str(args.vectors).split(",") if v.strip()]
+    summary = fuzz_target(
+        args.target,
+        seed=int(args.seed),
+        viewports=vp_list,
+        vectors=vec_list,
+        max_states=int(args.max_states),
+        max_actions=int(args.max_actions),
+        max_inputs_per_field=int(args.max_inputs_per_field),
+        time_budget_s=float(args.time_budget),
+        timeout_ms=int(args.timeout_ms),
+        safe_mode=not bool(args.allow_mutations),
+        allow_mutations=bool(args.allow_mutations),
+        allow_network=bool(args.allow_network),
+        minimize_repros=not bool(args.no_minimize),
+        out_dir=args.out,
+        repo_root=args.repo,
+        include_taste=bool(args.include_taste),
+    )
+    if args.json:
+        sys.stdout.write(json.dumps(summary.to_dict(), indent=2, ensure_ascii=False) + "\n")
+    else:
+        sys.stdout.write(_format_human_fuzz_report(summary))
+    return 2 if _should_fail_fuzz(summary, args.fail_on) else 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Build the top-level PixelCritic CLI argument parser."""
     parser = argparse.ArgumentParser(
@@ -536,7 +613,44 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_verify.set_defaults(func=_cmd_verify)
 
-    # 5. mcp
+    # 5. fuzz
+    p_fuzz = subparsers.add_parser(
+        "fuzz",
+        help="Autonomously discover entry points, fuzz inputs/states/API/viewports, and export Playwright repros.",
+    )
+    p_fuzz.add_argument("target", help="HTTP(S) URL or local HTML file path to fuzz")
+    p_fuzz.add_argument("--seed", type=int, default=42, help="Deterministic PRNG seed (default: 42)")
+    p_fuzz.add_argument(
+        "--viewports",
+        default="desktop,mobile",
+        help="Comma-separated viewports: desktop,mobile,tablet,se or both/all (default: desktop,mobile)",
+    )
+    p_fuzz.add_argument(
+        "--vectors",
+        default="all",
+        help="Comma-separated attack vectors: all or states,inputs,dirty_data,viewports,chaos,a11y",
+    )
+    p_fuzz.add_argument("--max-states", type=int, default=16, help="Maximum unique UI states to explore")
+    p_fuzz.add_argument("--max-actions", type=int, default=60, help="Maximum click/explore actions")
+    p_fuzz.add_argument("--max-inputs-per-field", type=int, default=4, help="Adversarial payloads per input")
+    p_fuzz.add_argument("--time-budget", type=float, default=45.0, help="Max fuzzing time budget in seconds")
+    p_fuzz.add_argument("--timeout-ms", type=int, default=12000, help="Per-navigation timeout in ms")
+    p_fuzz.add_argument("--out", type=Path, default=None, help="Output directory for bug reel, screenshots, and Playwright repros")
+    p_fuzz.add_argument("--repo", type=Path, default=None, help="Optional repo root for candidate source file:line mapping")
+    p_fuzz.add_argument(
+        "--fail-on",
+        choices=("critical", "major", "any", "none"),
+        default="none",
+        help="Return exit code 2 when findings meet threshold (default: none)",
+    )
+    p_fuzz.add_argument("--allow-mutations", action="store_true", help="Allow clicking destructive/mutating controls")
+    p_fuzz.add_argument("--allow-network", action="store_true", help="Allow network requests for local HTML files")
+    p_fuzz.add_argument("--no-minimize", action="store_true", help="Skip delta-debug trace minimization")
+    p_fuzz.add_argument("--include-taste", action="store_true", help="Include subjective anti-slop defects")
+    p_fuzz.add_argument("--json", action="store_true", help="Emit strict JSON report to stdout")
+    p_fuzz.set_defaults(func=_cmd_fuzz)
+
+    # 6. mcp
     p_mcp = subparsers.add_parser(
         "mcp",
         help="Launch the PixelCritic MCP server over stdio.",

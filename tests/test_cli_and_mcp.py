@@ -638,6 +638,7 @@ def test_mcp_all_four_tools_end_to_end(
         "pixelcritic_audit_url",
         "pixelcritic_audit_html",
         "pixelcritic_diff_baseline",
+        "pixelcritic_fuzz_app",
         "pixelcritic_verify_css_patch",
         "pixelcritic_prune_dom",
     }

@@ -1,10 +1,32 @@
 # PixelCritic (Public Beta)
 
-**Catch visual UI regressions before you merge.**  
-Local Playwright audits, browser-tested CSS suggestions, and baseline-aware CI for coding agents and frontend teams. **No GPU required.**
+**Catch visual UI regressions and stateful edge-case bugs before you merge.**  
+Local Playwright audits, an **autonomous deterministic UI fuzzer (`pixelcritic fuzz`)**, browser-tested CSS suggestions, baseline-aware CI, and a zero-dependency MCP server for coding agents. **No GPU required.**
 
-- **Deterministic-first (`~106 ms` p50 on CPU benchmarks, `0 MB` weights):** Real Playwright Chromium geometry, alpha-composited WCAG contrast, floating-overlay occlusion, missing-asset detection, sibling-aware surgical CSS repair suggestions (plain CSS by default, escalating to `!important` only when inline styles block cascade, with byte-for-byte verified diffs and media-scoped multi-viewport output), collateral CTA-shrink guards, baseline-aware PR regression diffing (`--baseline`), and candidate source-file locations (`--repo`).
+- **Autonomous UI Fuzzer & Bug-Exploit Engine (`pixelcritic fuzz <url>`):** Stack-agnostic (React, Next.js, Vue, Svelte, Shadow DOM, plain HTML) seeded deterministic crawler (`--seed 42`) that discovers interactive entry points, attacks them with 5 adversarial vectors (typed input boundaries, dirty-data/RTL stress, viewports/dark-mode/sticky-scroll, API/network chaos `[]`/`500`, and keyboard focus-trap probes), minimizes traces via delta-debugging, and exports **runnable Python + TypeScript Playwright repro tests** plus an offline HTML visual bug reel (`report.html`).
+- **Deterministic-first Visual Audit (`~106 ms` p50 on CPU benchmarks, `0 MB` weights):** Real Playwright Chromium geometry, alpha-composited WCAG contrast, floating-overlay occlusion, missing-asset detection, sibling-aware surgical CSS repair suggestions (plain CSS by default, escalating to `!important` only when inline styles block cascade, with byte-for-byte verified diffs and media-scoped multi-viewport output), collateral CTA-shrink guards, baseline-aware PR regression diffing (`--baseline`), and candidate source-file locations (`--repo`).
 - **Optional 4B VLM escalation (`--backend openai|ollama|hf`):** Local `llama.cpp` GGUF (`PixelCritic-4B`, `Q8_0` / `Q4_K_M`) filtered by live-DOM grounding (`grounding.py`) so hallucinated selectors, non-existent tags, and bogus CSS patches for 404 assets are rejected before verification.
+
+## Autonomous UI Fuzzing (`pixelcritic fuzz`) — Multi-Stack Exploit Proof
+
+Point `pixelcritic fuzz` at **any app in any stack** with zero test files written:
+
+```bash
+pixelcritic fuzz http://localhost:3000 \
+  --seed 42 \
+  --viewports desktop,mobile \
+  --vectors all \
+  --out ./fuzz_report \
+  --repo . \
+  --fail-on critical
+```
+
+Verified on our 5-app multi-stack adversarial testbed (`scripts/fuzz_benchmark.py`, `seed=42`):
+- **4 / 4 buggy apps exploited** (SPA dashboard dark-mode contrast + API `500` crash + scrolled modal occlusion; E-Commerce negative-qty `RangeError` + long-string overflow + dead button; Search XSS `innerHTML` reflection + empty-`[]` crash; open Shadow DOM unclosable modal + keyboard focus trap + mobile overflow).
+- **0 false positives** across `84` adversarial actions & `12` states on our clean accessible reference app.
+- **100% deterministic (`Run 1 == Run 2`):** identical SHA-1 exploit fingerprints (`7/7`) on repeated `seed=42` runs, exporting runnable `test_repro_*.py` and `repro_*.spec.ts` Playwright tests.
+
+![PixelCritic Fuzz Multi-Stack Exploit Proof](docs/assets/example_fuzz_proof_sheet.png)
 
 ## Live Before / After Examples (CPU, Reviewed Plain CSS Suggestions)
 
@@ -88,7 +110,7 @@ pixelcritic audit http://localhost:3000 \
 ### 3. MCP Server (Claude Code / Cursor / Codex), Ollama & GitHub Action
 
 ```bash
-# MCP Server for coding agents (5 tools: audit_url, audit_html, diff_baseline, verify_css_patch, prune_dom)
+# MCP Server for coding agents (6 zero-dependency stdio tools: audit_url, audit_html, diff_baseline, fuzz_app, verify_css_patch, prune_dom)
 pixelcritic-mcp
 
 # Ollama (optional local 4B VLM via integrations/ollama/Modelfile)

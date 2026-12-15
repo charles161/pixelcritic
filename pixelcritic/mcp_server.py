@@ -340,10 +340,42 @@ def pixelcritic_prune_dom(
     }
 
 
+def pixelcritic_fuzz_app(
+    target: str,
+    viewports: Sequence[str] = ("desktop", "mobile"),
+    vectors: Sequence[str] = ("states", "inputs", "viewports", "chaos", "a11y"),
+    seed: int = 42,
+    max_states: int = 12,
+    max_actions: int = 40,
+    time_budget_s: float = 35.0,
+    out_dir: str | None = None,
+    repo_root: str | None = None,
+) -> dict[str, Any]:
+    """Autonomously explore entry points, fuzz inputs/API/viewports/a11y, and return proven exploits + repros."""
+    from pixelcritic.fuzzer.runner import fuzz_target
+
+    cleaned = target.strip()
+    is_url = cleaned.lower().startswith(("http://", "https://"))
+    summary = fuzz_target(
+        cleaned if is_url else Path(cleaned),
+        seed=int(seed),
+        viewports=tuple(viewports),
+        vectors=tuple(vectors),
+        max_states=int(max_states),
+        max_actions=int(max_actions),
+        time_budget_s=float(time_budget_s),
+        allow_network=is_url,
+        out_dir=out_dir,
+        repo_root=repo_root,
+    )
+    return summary.to_dict()
+
+
 _CORE_TOOLS: tuple[Callable[..., Any], ...] = (
     pixelcritic_audit_url,
     pixelcritic_audit_html,
     pixelcritic_diff_baseline,
+    pixelcritic_fuzz_app,
     pixelcritic_verify_css_patch,
     pixelcritic_prune_dom,
 )
@@ -374,6 +406,7 @@ __all__ = [
     "pixelcritic_audit_html",
     "pixelcritic_audit_url",
     "pixelcritic_diff_baseline",
+    "pixelcritic_fuzz_app",
     "pixelcritic_prune_dom",
     "pixelcritic_verify_css_patch",
     "run_stdio",
