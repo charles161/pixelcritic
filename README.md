@@ -5,6 +5,20 @@
 - **Deterministic-first (`< 150 ms` warm CPU, `0 MB` weights):** Real Playwright Chromium geometry, alpha-composited WCAG contrast, floating-overlay occlusion, broken-asset detection, sibling-aware surgical CSS auto-repair (`0` `!important` hacks, byte-for-byte verified diffs), anti-hack + collateral CTA-shrink guards, PR baseline regression diffing (`--baseline`), and repository source-file mapping (`--repo`).
 - **Optional 4B VLM escalation (`--backend openai|ollama|hf`):** Local `llama.cpp` GGUF (`Q8_0` / `Q4_K_M`) filtered by strict live-DOM grounding (`grounding.py`) so hallucinated selectors, non-existent tags, and bogus CSS patches for 404 assets are rejected before verification.
 
+## Live Sub-Second Before / After Results (CPU, Plain CSS, `0` `!important`)
+
+| Unseen App (OOD Stress Test) | Defects Resolved | Remaining CSS | Non-CSS Asset Flags | Wall Time (End-to-End) |
+| :--- | :---: | :---: | :---: | :---: |
+| **Meridian Treasury** (Fintech Desktop — floating overlay + low contrast + clipped title) | **`6 / 6`** (`100%`) | `0` | `0` | **`658 ms`** |
+| **Veloce Espresso** (Mobile Checkout — 4 tiny chips + horizontal overflow + contrast) | **`7 / 7`** (`100%`) | `0` | `0` | **`406 ms`** |
+| **HyperNova AI** (AI-Slop SaaS + wrapped nav + 404 image) | **`16 / 16`** (`100%` CSS) | `0` | `1` (honest 404 flag) | **`607 ms`** |
+
+![Meridian Treasury Before and After](docs/assets/example_fintech_desktop.png)
+
+![Veloce Espresso Mobile Checkout Before and After](docs/assets/example_checkout_mobile.png)
+
+![HyperNova AI Slop SaaS Before and After](docs/assets/example_slop_saas_desktop.png)
+
 ## Honest 500-Case Attribution: Deterministic Engine vs. Local 4B VLM (`PixelCritic-Bench v1.0`)
 
 Following an external technical critique, we benchmarked the **blind deterministic engine alone (`0 MB` weights, CPU)** against our trained `PixelCritic-4B` models on all `500` frozen cases (`bench/v1/manifest.json`, family-disjoint templates; note that `PixelCritic-Bench v1.0` shares oracle/mutator conventions and should be read as a regression benchmark alongside real-web OOD stress tests):
