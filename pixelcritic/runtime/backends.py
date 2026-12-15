@@ -280,7 +280,7 @@ class OpenAICompatBackend(InferenceBackend):
         api_key_env: str | None = "OPENAI_API_KEY",
         api_key: str | None = None,
         timeout_s: float = 180.0,
-        max_tokens: int = 640,
+        max_tokens: int = 1024,
         temperature: float = 0.0,
         use_json_schema: bool = False,
         use_json_object: bool = False,

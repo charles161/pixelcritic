@@ -241,6 +241,71 @@ def test_audit_target_with_callable_backend_and_live_verification(
     assert result.reports[0].source == "mock-pixelcritic-4b"
 
 
+def test_audit_target_canonicalizes_unsorted_defects_and_prunes_regressing_patch(
+    browser_pool: BrowserPool,
+    sample_html_files: dict[str, Path],
+) -> None:
+    """Live runtime must recover valid unsorted/verdict-mismatched JSON and prune regressing patches."""
+    from pixelcritic.runtime.loop import audit_target
+
+    # Deliberately unsorted (y1=400 before y1=100) + mismatched verdict + 1 regressing contrast patch
+    raw_payload = json.dumps(
+        {
+            "verdict": "needs_polish",
+            "scores": {"visual_craft": 6.5, "usability_a11y": 4.5, "anti_slop": 9.0},
+            "defects": [
+                {
+                    "id": "d1",
+                    "category": "cramped_spacing_or_dead_void",
+                    "severity": "major",
+                    "viewport": "desktop",
+                    "bbox_1000": [0, 400, 500, 600],
+                    "selector": "section.pc-hero-split p",
+                    "explanation": "Spurious patch that breaks text contrast.",
+                    "css_patch": {
+                        "selector": "section.pc-hero-split p",
+                        "declarations": {"color": "#f6f5f2"},
+                    },
+                },
+                {
+                    "id": "d2",
+                    "category": "horizontal_overflow",
+                    "severity": "critical",
+                    "viewport": "desktop",
+                    "bbox_1000": [0, 80, 1000, 420],
+                    "selector": "section.pc-hero-split",
+                    "explanation": "Hero split exceeds viewport width at 1760px.",
+                    "css_patch": {
+                        "selector": "section.pc-hero-split",
+                        "declarations": {"width": "auto", "max-width": "100%"},
+                    },
+                },
+            ],
+        }
+    )
+    backend = CallableBackend(
+        fn=lambda _req: (raw_payload, 0.0),
+        model_id="mock-unsorted-4b",
+        runtime_label="unit-mock",
+    )
+
+    result = audit_target(
+        sample_html_files["faulty_overflow"],
+        viewports=("desktop",),
+        mode="FAST",
+        backend=backend,
+        verify_fix=True,
+        pool=browser_pool,
+    )
+    assert result.reports[0].parse_ok is True
+    assert result.verdict == "broken"
+    assert result.verified_fix is True
+    assert result.reports[0].verification is not None
+    assert result.reports[0].verification["anti_hack"]["passed"] is True
+    assert "#f6f5f2" not in result.css_diff
+    assert "max-width: 100%" in result.css_diff
+
+
 # ---------------------------------------------------------------------------
 # 2. CLI Subcommands (pixelcritic/cli.py)
 # ---------------------------------------------------------------------------

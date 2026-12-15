@@ -142,6 +142,53 @@ class AuditRunResult:
         }
 
 
+def _parse_runtime_output(
+    raw_text: str,
+    mode: AuditMode,
+) -> tuple[bool, PixelCriticOutput | None, str | None, str | None]:
+    """Parse model output strictly first, falling back to canonical sort/verdict recovery for live CLI/MCP."""
+    parsed = parse_model_output(raw_text, mode=mode)
+    if parsed.ok and parsed.output is not None:
+        return True, parsed.output, None, parsed.think_text
+
+    text = raw_text.strip()
+    think_text = parsed.think_text
+    if mode == "GROUNDED" and "</think>" in text:
+        think_part, text = text.split("</think>", 1)
+        think_text = think_part.replace("<think>", "").strip()
+        text = text.strip()
+    if text.startswith("```"):
+        lines = text.splitlines()
+        if len(lines) >= 3 and lines[-1].strip().startswith("```"):
+            text = "\n".join(lines[1:-1]).strip()
+
+    try:
+        obj = json.loads(text)
+    except Exception:  # noqa: BLE001
+        return False, None, parsed.error, think_text
+
+    if not isinstance(obj, dict) or not isinstance(obj.get("scores"), dict):
+        return False, None, parsed.error, think_text
+
+    raw_defects = obj.get("defects")
+    if not isinstance(raw_defects, list):
+        return False, None, parsed.error, think_text
+
+    try:
+        scores = AuditScores.model_validate(obj["scores"])
+        valid_defects: list[DefectItem] = []
+        for idx, item in enumerate(raw_defects[:MAX_DEFECTS], start=1):
+            if not isinstance(item, dict):
+                continue
+            fixed_item = dict(item)
+            fixed_item["id"] = f"d{idx}"
+            valid_defects.append(DefectItem.model_validate(fixed_item))
+        canonical = PixelCriticOutput.from_unsorted(scores=scores, defects=valid_defects)
+        return True, canonical, None, think_text
+    except Exception:  # noqa: BLE001
+        return False, None, parsed.error, think_text
+
+
 def _normalize_mode(mode: str) -> AuditMode:
     upper = mode.strip().upper()
     if upper not in ("FAST", "GROUNDED"):
@@ -578,11 +625,9 @@ def audit_target(
                             parse_ok = False
                             parse_error = resp.error
                         else:
-                            parsed = parse_model_output(resp.raw_text, mode=resolved_mode)
-                            parse_ok = parsed.ok
-                            output = parsed.output
-                            parse_error = parsed.error
-                            think_text = parsed.think_text
+                            parse_ok, output, parse_error, think_text = _parse_runtime_output(
+                                resp.raw_text, mode=resolved_mode
+                            )
                     else:
                         t_inf = time.perf_counter()
                         before_snap = detect_defects(page, viewport=_vp)
@@ -644,8 +689,48 @@ def audit_target(
                                     verified_patches = [alt_patch]
                                     break
 
+                        # Closed-loop anti-hack pruning: if a multi-patch bundle fails anti-hack
+                        # (e.g., removing a gradient exposes low-contrast text), drop only the
+                        # regressing patch(es) and re-verify the safe passing subset!
+                        if (
+                            not (ver_result.passed and ver_result.anti_hack.passed)
+                            and len(defects_list) > 1
+                        ):
+                            safe_defects: list[DefectItem] = []
+                            for cand_def in defects_list:
+                                indiv = verify_css_patches_on_page(
+                                    page=page,
+                                    patches=[cand_def.css_patch],
+                                    viewport=_vp,
+                                    before_snapshot=before_snap,
+                                    target_categories=[cand_def.category],
+                                )
+                                if indiv.anti_hack.passed and indiv.fixed_count > 0:
+                                    safe_defects.append(cand_def)
+                            if safe_defects and len(safe_defects) < len(defects_list):
+                                safe_patches = [d.css_patch for d in safe_defects]
+                                safe_ver = verify_css_patches_on_page(
+                                    page=page,
+                                    patches=safe_patches,
+                                    viewport=_vp,
+                                    before_snapshot=before_snap,
+                                    target_categories=sorted({d.category for d in safe_defects}),
+                                )
+                                if safe_ver.passed and safe_ver.anti_hack.passed:
+                                    ver_result = safe_ver
+                                    verified_patches = safe_patches
+                                    css_diff_defects = safe_defects
+                                else:
+                                    css_diff_defects = defects_list
+                            else:
+                                css_diff_defects = defects_list
+                        else:
+                            css_diff_defects = defects_list
+
                         verify_ms = float(ver_result.verify_ms)
                         ver_dict = _verification_to_dict(ver_result)
+                    else:
+                        css_diff_defects = defects_list
 
                     before_ann_str: str | None = None
                     after_fix_str: str | None = None
@@ -671,7 +756,7 @@ def audit_target(
                             after_file.write_bytes(after_png)
                             after_fix_str = str(after_file)
 
-                    css_diff_str = format_css_diff(defects_list)
+                    css_diff_str = format_css_diff(css_diff_defects)
 
                     return ViewportAuditReport(
                         viewport=_vp,
@@ -724,7 +809,7 @@ def audit_target(
         agg_scores = {}
 
     all_defects: list[DefectItem] = [d for r in reports for d in r.defects]
-    combined_css_diff = format_css_diff(all_defects)
+    combined_css_diff = "\n\n".join(r.css_diff for r in reports if r.css_diff)
 
     verified_reports = [r.verification for r in reports if r.verification is not None]
     if verified_reports:
