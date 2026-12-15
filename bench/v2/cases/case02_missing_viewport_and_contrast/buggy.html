@@ -1,0 +1,183 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <!-- Defect 1: Missing <meta name="viewport" content="width=device-width, initial-scale=1"> causes 980px fallback overflow on mobile -->
+  <title>API Explorer - Endpoint Reference</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #f8fafc;
+      --surface: #ffffff;
+      --border: #cbd5e1;
+      --ink: #0f172a;
+      --muted: #334155;
+      --accent: #1d4ed8;
+      --accent-ink: #ffffff;
+      /* Defect 2: Mint green #49cc90 with #ffffff ink has 2.03:1 WCAG contrast (fails 4.5:1 AA) */
+      --badge-bg: #49cc90;
+      --badge-ink: #ffffff;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0b1120;
+        --surface: #111827;
+        --border: #334155;
+        --ink: #f8fafc;
+        --muted: #cbd5e1;
+        --accent: #2563eb;
+        --accent-ink: #ffffff;
+        --badge-bg: #49cc90;
+        --badge-ink: #ffffff;
+      }
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: system-ui, -apple-system, sans-serif;
+      background: var(--bg);
+      color: var(--ink);
+      line-height: 1.5;
+    }
+    main {
+      max-width: 860px;
+      margin: 0 auto;
+      padding: 24px 20px 48px;
+    }
+    .hero-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 12px;
+      margin-bottom: 12px;
+    }
+    h1 {
+      margin: 0;
+      font-size: 28px;
+      line-height: 1.2;
+      overflow-wrap: anywhere;
+    }
+    .status-badge {
+      display: inline-flex;
+      align-items: center;
+      padding: 6px 12px;
+      border-radius: 999px;
+      background: var(--badge-bg);
+      color: var(--badge-ink);
+      font-size: 13px;
+      font-weight: 700;
+      letter-spacing: 0.02em;
+    }
+    p.lead {
+      margin: 0 0 24px;
+      color: var(--muted);
+      font-size: 16px;
+    }
+    .endpoint-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 20px;
+    }
+    .endpoint-trigger {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      max-width: 100%;
+      min-height: 44px;
+      min-width: 44px;
+      padding: 10px 18px;
+      border-radius: 8px;
+      border: 1px solid var(--accent);
+      background: var(--accent);
+      color: var(--accent-ink);
+      font-size: 15px;
+      font-weight: 600;
+      text-align: left;
+      white-space: normal;
+      overflow-wrap: anywhere;
+      cursor: pointer;
+    }
+    .endpoint-trigger:focus-visible {
+      outline: 3px solid #f59e0b;
+      outline-offset: 2px;
+    }
+    .endpoint-panel {
+      margin-top: 16px;
+      padding-top: 16px;
+      border-top: 1px solid var(--border);
+    }
+    .method-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 10px;
+      margin-bottom: 10px;
+    }
+    .method-badge {
+      display: inline-flex;
+      align-items: center;
+      padding: 5px 12px;
+      border-radius: 6px;
+      background: var(--badge-bg);
+      color: var(--badge-ink);
+      font-size: 13px;
+      font-weight: 700;
+    }
+    code.route-path {
+      font-family: ui-monospace, SFMono-Regular, monospace;
+      font-size: 14px;
+      color: var(--ink);
+      overflow-wrap: anywhere;
+    }
+    .schema-note {
+      margin: 0;
+      font-size: 14px;
+      color: var(--muted);
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <div class="hero-row">
+      <h1>API Explorer</h1>
+      <span id="api-status-badge" class="status-badge">OAS 3.1 LIVE</span>
+    </div>
+    <p class="lead">Inspect deployment endpoints, payload schemas, and response guarantees.</p>
+
+    <section class="endpoint-card" aria-label="Deployment Endpoint">
+      <button
+        id="toggle-endpoint-btn"
+        class="endpoint-trigger"
+        type="button"
+        aria-expanded="false"
+        aria-controls="endpoint-panel"
+      >
+        Inspect /v1/deployments
+      </button>
+
+      <div id="endpoint-panel" class="endpoint-panel" hidden>
+        <div class="method-row">
+          <span id="endpoint-method-badge" class="method-badge">POST</span>
+          <code class="route-path">/v1/deployments/preview</code>
+        </div>
+        <p class="schema-note">Returns a signed preview build descriptor with immutable artifact checksums.</p>
+      </div>
+    </section>
+  </main>
+
+  <script>
+    'use strict';
+    (function initExplorer() {
+      const btn = document.getElementById('toggle-endpoint-btn');
+      const panel = document.getElementById('endpoint-panel');
+      if (!btn || !panel) return;
+      btn.addEventListener('click', () => {
+        const nextOpen = panel.hidden;
+        panel.hidden = !nextOpen;
+        btn.setAttribute('aria-expanded', String(nextOpen));
+      });
+    })();
+  </script>
+</body>
+</html>

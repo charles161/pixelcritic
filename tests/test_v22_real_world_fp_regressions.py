@@ -18,6 +18,7 @@ from pixelcritic.fuzzer.oracle import (
     read_click_probe_state,
 )
 from pixelcritic.fuzzer.repro import export_repros
+from pixelcritic.fuzzer.runner import _new_context_and_page
 from pixelcritic.fuzzer.types import ActionStep, ExploitFinding
 from pixelcritic.oracle.detector import detect_defects
 
@@ -118,7 +119,10 @@ def test_real_world_oracle_false_positive_guards(tmp_path: Path) -> None:
         </div>
       </div>
     </div>
-    <button id="active-seg" type="button" aria-pressed="true" style="padding:12px 16px;">Selected Mode</button>
+    <div role="group" aria-label="View mode" style="display:flex;gap:8px;margin-bottom:16px;">
+      <button id="active-seg" type="button" aria-pressed="true" style="padding:12px 16px;">Selected Mode</button>
+      <button id="inactive-seg" type="button" aria-pressed="false" style="padding:12px 16px;">Alternate Mode</button>
+    </div>
     <p id="lower-para" style="margin-top:120px;">Normal flow paragraph below fold.</p>
   </main>
 </body>
@@ -160,7 +164,7 @@ def test_real_world_oracle_false_positive_guards(tmp_path: Path) -> None:
             ]
             assert not scrolled_occ, f"Sticky topbar scroll-past should not trigger z_index_occlusion: {scrolled_occ}"
 
-            # 4. Already-active aria-pressed="true" control must be ineligible for dead_click_no_effect
+            # 4. Already-active grouped aria-pressed="true" segmented control must be ineligible for dead_click_no_effect
             page.evaluate("window.scrollTo(0, 0)")
             before = capture_click_probe_state(page, "#active-seg")
             page.locator("#active-seg").click()
@@ -169,6 +173,164 @@ def test_real_world_oracle_false_positive_guards(tmp_path: Path) -> None:
             assert click_eval["eligible"] is False
             assert click_eval["is_dead_click"] is False
             ctx.close()
+        finally:
+            browser.close()
+
+
+def test_real_world_oracle_paired_positive_control_recall(tmp_path: Path) -> None:
+    """Paired positive-control (broken) tests proving FP guards preserve recall on genuine bugs."""
+    broken_html = tmp_path / "paired_positive_controls.html"
+    broken_html.write_text(
+        """<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Paired Positive Controls</title>
+  <style>
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: system-ui, sans-serif; color: #111827; background: #ffffff; }
+    header.topbar {
+      position: sticky; top: 0; z-index: 100; height: 64px; width: 100%;
+      background: #ffffff; border-bottom: 1px solid #cbd5e1;
+      display: flex; align-items: center; justify-content: space-between; padding: 0 20px;
+    }
+    nav#broken-nav {
+      display: flex; flex-wrap: wrap; width: 220px; gap: 10px;
+      background: #f8fafc; padding: 6px 8px;
+    }
+    nav#broken-nav a {
+      color: #111827; text-decoration: none; padding: 6px 8px; white-space: nowrap;
+    }
+    main { max-width: 960px; margin: 0 auto; padding: 24px 20px 1200px; }
+    details#expanded-broken { margin-bottom: 24px; padding: 12px; border: 1px solid #cbd5e1; }
+    #overlap-a { margin: 8px 0 0; line-height: 24px; background: #f8fafc; }
+    #overlap-b { margin: -22px 0 0; line-height: 24px; }
+    #clipped-cta {
+      width: 92px; overflow: hidden; white-space: nowrap;
+      padding: 10px 8px; background: #0f172a; color: #ffffff; border: 0; border-radius: 6px;
+      margin-bottom: 16px; display: block;
+    }
+    #occluded-fixed-modal {
+      position: fixed; top: 20px; left: 160px; width: 340px; height: 180px; z-index: 10;
+      background: #ffffff; border: 1px solid #94a3b8; padding: 16px;
+      box-shadow: 0 10px 24px rgba(0, 0, 0, 0.16);
+    }
+    #occluded-fixed-modal h2 { margin: 0 0 10px; font-size: 20px; }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <a href="#top" style="font-weight:700;color:#111827;text-decoration:none;">Brand</a>
+    <nav id="broken-nav" aria-label="Broken Horizontal Nav">
+      <a href="#home">Home</a>
+      <a href="#products">Products</a>
+      <a href="#pricing">Pricing</a>
+      <a href="#docs">Docs</a>
+      <a href="#support">Support</a>
+    </nav>
+  </header>
+  <main id="top">
+    <details id="expanded-broken" open>
+      <summary>Expanded section</summary>
+      <p id="overlap-a">Expanded details line colliding with sibling below.</p>
+      <p id="overlap-b">Genuinely overlapping sibling inside open details.</p>
+    </details>
+
+    <button id="clipped-cta" type="button">Start Enterprise Free Trial Now</button>
+
+    <div class="plain-segmented" style="display:flex;gap:8px;margin-bottom:16px;">
+      <button id="plain-seg-active" type="button" aria-pressed="true" style="padding:10px 14px;">Day</button>
+      <button id="plain-seg-inactive" type="button" aria-pressed="false" style="padding:10px 14px;">Week</button>
+    </div>
+
+    <button id="broken-mute" type="button" aria-pressed="true" style="padding:12px 16px;">Mute</button>
+  </main>
+
+  <div id="occluded-fixed-modal" role="dialog" aria-modal="true" aria-label="Status">
+    <h2 id="modal-heading">Fixed Modal Under Sticky Header</h2>
+    <p>Top heading sits behind the 64px sticky topbar.</p>
+  </div>
+</body>
+</html>
+""",
+        encoding="utf-8",
+    )
+    uri = broken_html.resolve().as_uri()
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(headless=True)
+        try:
+            ctx = browser.new_context(viewport={"width": 1440, "height": 900}, reduced_motion="reduce")
+            page = ctx.new_page()
+            page.goto(uri, wait_until="load")
+
+            snap = detect_defects(page, viewport="desktop")
+            cats = {d.category for d in snap.defects}
+
+            # 1. Expanded <details open> with genuine overlapping siblings -> element_overlap_collision DETECTED
+            assert "element_overlap_collision" in cats, (
+                f"Expected element_overlap_collision inside <details open>, got: {[(d.category, d.selector) for d in snap.defects]}"
+            )
+
+            # 2. Genuinely wrapped horizontal <nav> -> nav_wrap_break DETECTED
+            assert "nav_wrap_break" in cats, (
+                f"Expected nav_wrap_break on wrapped <nav>, got: {[(d.category, d.selector) for d in snap.defects]}"
+            )
+
+            # 3. Genuinely clipped visible primary button (without .sr-only) -> text_clipping_truncation DETECTED
+            clip_sels = [d.selector for d in snap.defects if d.category == "text_clipping_truncation"]
+            assert any("clipped-cta" in s for s in clip_sels), (
+                f"Expected text_clipping_truncation on #clipped-cta, got: {clip_sels}"
+            )
+
+            # 4. Fixed modal (top: 20px) occluded under 64px sticky header EVEN AT scrollY = 200 -> z_index_occlusion DETECTED
+            page.evaluate("window.scrollTo(0, 200)")
+            page.wait_for_timeout(40)
+            assert page.evaluate("window.scrollY") >= 180
+            snap_scrolled = detect_defects(page, viewport="desktop")
+            occ_scrolled = [d for d in snap_scrolled.defects if d.category == "z_index_occlusion"]
+            assert occ_scrolled, (
+                f"Expected z_index_occlusion on fixed modal behind sticky header at scrollY=200, "
+                f"got: {[(d.category, d.selector) for d in snap_scrolled.defects]}"
+            )
+            diff_scrolled = detect_differential_visual_exploits(
+                page, viewport="desktop", baseline_snapshot=None, url=uri
+            )
+            assert any(f.visual_category == "z_index_occlusion" for f in diff_scrolled), (
+                "Differential visual detector must also preserve fixed-modal sticky-header z_index_occlusion!"
+            )
+
+            # 5. Standalone broken <button aria-pressed="true">Mute</button> -> eligible=True & is_dead_click=True!
+            page.evaluate("window.scrollTo(0, 0)")
+            before_mute = capture_click_probe_state(page, "#broken-mute")
+            page.locator("#broken-mute").click()
+            after_mute = read_click_probe_state(page, "#broken-mute")
+            mute_eval = evaluate_click_effect(before_mute, after_mute, selector="#broken-mute")
+            assert mute_eval["eligible"] is True, f"Standalone toggle must remain eligible, got: {mute_eval}"
+            assert mute_eval["is_dead_click"] is True, f"Broken standalone Mute toggle must report dead click, got: {mute_eval}"
+
+            # Confirm sibling-grouped segmented button without role="group" is still exempted cleanly
+            before_seg = capture_click_probe_state(page, "#plain-seg-active")
+            page.locator("#plain-seg-active").click()
+            after_seg = read_click_probe_state(page, "#plain-seg-active")
+            seg_eval = evaluate_click_effect(before_seg, after_seg, selector="#plain-seg-active")
+            assert seg_eval["eligible"] is False
+            assert seg_eval["is_dead_click"] is False
+            ctx.close()
+
+            # 6. Runner DPR parity: mobile=2, desktop=1 (matching exported repros 1:1)
+            d_ctx, d_page = _new_context_and_page(
+                browser, viewport_key="desktop", timeout_ms=5000, allow_network=False
+            )
+            m_ctx, m_page = _new_context_and_page(
+                browser, viewport_key="mobile", timeout_ms=5000, allow_network=False
+            )
+            try:
+                assert d_page.evaluate("window.devicePixelRatio") == 1
+                assert m_page.evaluate("window.devicePixelRatio") == 2
+            finally:
+                d_ctx.close()
+                m_ctx.close()
         finally:
             browser.close()
 

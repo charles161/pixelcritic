@@ -466,8 +466,8 @@ def install_mutation_guard(
     """Install a Playwright route guard that intercepts mutating HTTP requests in safe mode.
 
     When blocking is enabled (default when ``allow_mutations=False``, or explicitly
-    controlled via ``block_http_mutations``), same-origin ``POST``, ``PUT``, ``PATCH``,
-    and ``DELETE`` requests are fulfilled safely with HTTP 403, header
+    controlled via ``block_http_mutations``), both same-origin and cross-origin ``POST``,
+    ``PUT``, ``PATCH``, and ``DELETE`` requests are fulfilled safely with HTTP 403, header
     ``X-PixelCritic-SafeMode-Blocked: 1``, and body ``{"blocked_by":"pixelcritic_safe_mode"}``
     while incrementing ``stats["blocked"]``.
     """
@@ -499,11 +499,7 @@ def install_mutation_guard(
             return
 
         req_origin = _origin_tuple(req.url)
-        if expected_origin is not None:
-            if req_origin != expected_origin:
-                route.fallback()
-                return
-        elif req_origin is None:
+        if req_origin is None:
             route.fallback()
             return
 
@@ -514,10 +510,18 @@ def install_mutation_guard(
         if len(urls_list) < 50:
             urls_list.append(f"{method} {req.url}")
 
+        resp_headers = {"X-PixelCritic-SafeMode-Blocked": "1"}
+        req_origin_hdr = (req.headers or {}).get("origin", "")
+        if req_origin_hdr and req_origin != expected_origin:
+            resp_headers["Access-Control-Allow-Origin"] = req_origin_hdr
+            resp_headers["Access-Control-Expose-Headers"] = "X-PixelCritic-SafeMode-Blocked"
+            if req_origin_hdr != "null":
+                resp_headers["Access-Control-Allow-Credentials"] = "true"
+
         route.fulfill(
             status=403,
             content_type="application/json; charset=utf-8",
-            headers={"X-PixelCritic-SafeMode-Blocked": "1"},
+            headers=resp_headers,
             body='{"blocked_by":"pixelcritic_safe_mode"}',
         )
 

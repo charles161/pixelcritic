@@ -1,0 +1,147 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Preferences Panel - Notification Controls</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #f8fafc;
+      --surface: #ffffff;
+      --border: #cbd5e1;
+      --ink: #0f172a;
+      --muted: #334155;
+      --accent: #1d4ed8;
+      --accent-ink: #ffffff;
+      --code-bg: #f1f5f9;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0b1120;
+        --surface: #111827;
+        --border: #334155;
+        --ink: #f8fafc;
+        --muted: #cbd5e1;
+        --accent: #2563eb;
+        --accent-ink: #ffffff;
+        --code-bg: #1e293b;
+      }
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: system-ui, -apple-system, sans-serif;
+      background: var(--bg);
+      color: var(--ink);
+      line-height: 1.5;
+    }
+    main {
+      max-width: 820px;
+      margin: 0 auto;
+      padding: 24px 20px 48px;
+    }
+    h1 {
+      margin: 0 0 8px;
+      font-size: 28px;
+      line-height: 1.2;
+    }
+    p.lead {
+      margin: 0 0 20px;
+      color: var(--muted);
+    }
+    .pref-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 20px;
+      margin-bottom: 18px;
+    }
+    .pref-card h2 {
+      margin: 0 0 8px;
+      font-size: 18px;
+    }
+    .pref-card p {
+      margin: 0 0 14px;
+      color: var(--muted);
+    }
+    button.toggle-btn {
+      min-height: 44px;
+      min-width: 44px;
+      padding: 10px 18px;
+      border-radius: 8px;
+      border: 1px solid var(--accent);
+      background: var(--accent);
+      color: var(--accent-ink);
+      font-size: 15px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    button.toggle-btn[aria-pressed="false"] {
+      border-color: var(--border);
+      background: var(--surface);
+      color: var(--ink);
+    }
+    button:focus-visible {
+      outline: 3px solid #f59e0b;
+      outline-offset: 2px;
+    }
+    /* Defect 2: Rigid min-width + nowrap on long endpoint string causes mobile horizontal overflow */
+    .webhook-endpoint-box {
+      display: inline-block;
+      min-width: 560px;
+      white-space: nowrap;
+      padding: 12px 14px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--code-bg);
+      font-family: ui-monospace, SFMono-Regular, monospace;
+      font-size: 14px;
+      color: var(--ink);
+    }
+    #mute-state-label {
+      margin: 12px 0 0;
+      font-size: 14px;
+      font-weight: 600;
+      color: var(--ink);
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Notification Preferences</h1>
+    <p class="lead">Configure alert muting and outbound webhook delivery targets.</p>
+
+    <section class="pref-card" aria-label="Alert Controls">
+      <h2>Alert Delivery</h2>
+      <p>Toggle whether non-critical digest alerts are currently silenced.</p>
+      <!-- Defect 1: Standalone toggle button starting pressed="true" with a dead click handler -->
+      <button id="mute-alerts-btn" class="toggle-btn" type="button" aria-pressed="true">Mute Alerts</button>
+      <p id="mute-state-label" role="status">Status: Alerts muted</p>
+    </section>
+
+    <section class="pref-card" aria-label="Webhook Target">
+      <h2>Delivery Endpoint</h2>
+      <p>Active signed callback identifier for build telemetry events.</p>
+      <div id="webhook-endpoint-box" class="webhook-endpoint-box">
+        callback_endpoint_production_us_west_2_telemetry_signed_token_v4_primary_stream
+      </div>
+    </section>
+  </main>
+
+  <script>
+    'use strict';
+    (function initPrefs() {
+      const muteBtn = document.getElementById('mute-alerts-btn');
+      if (!muteBtn) return;
+      // Defect 1: Broken handler refuses to toggle aria-pressed or update status text.
+      muteBtn.addEventListener('click', () => {
+        const current = muteBtn.getAttribute('aria-pressed');
+        if (current === 'true') {
+          return;
+        }
+      });
+    })();
+  </script>
+</body>
+</html>

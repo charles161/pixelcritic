@@ -1,0 +1,217 @@
+{
+  "schema_version": "2.0",
+  "bench_name": "PixelCritic-Bench v2.0",
+  "license": "Apache-2.0",
+  "description": "Frozen, SHA-256 verified paired buggy-vs-fixed browser revision benchmark evaluating root-cause recall, internal replay reproduction, live Python and TypeScript fail-on-buggy -> pass-on-fixed regression tests, workflow depth, and zero false alerts on clean modern web patterns.",
+  "total_cases": 6,
+  "buggy_cases": 5,
+  "clean_cases": 1,
+  "manifest_cases_sha256": "15462a56623c1721da49e1ce5a77776667b1c674e61c087e1a3a459f5e555f1a",
+  "cases": [
+    {
+      "case_id": "case01_reduced_motion_canvas",
+      "app_name": "wellness-canvas",
+      "title": "Strict-mode ReferenceError inside prefers-reduced-motion canvas startup",
+      "description": "Strict-mode undeclared variable inside a prefers-reduced-motion: reduce startup canvas draw throws ReferenceError and leaves the hero canvas blank; fixed with a proper const declaration that paints the static canvas cleanly.",
+      "buggy_path": "cases/case01_reduced_motion_canvas/buggy.html",
+      "fixed_path": "cases/case01_reduced_motion_canvas/fixed.html",
+      "expect_clean": false,
+      "expected_category": "uncaught_js_exception",
+      "expected_categories": [
+        "uncaught_js_exception"
+      ],
+      "expected_signature": "ReferenceError",
+      "expected_visual_categories": [],
+      "min_depth": 0,
+      "viewports": [
+        "desktop"
+      ],
+      "vectors": [
+        "states",
+        "viewports",
+        "a11y"
+      ],
+      "tags": [
+        "reduced_motion",
+        "canvas",
+        "strict_mode",
+        "startup_crash"
+      ],
+      "buggy_sha256": "13481f6907e0f601e458d5af2ace9f145040d11df8a52c2f69c31c33a3bddd8e",
+      "fixed_sha256": "30f33519034d273446ce00fbfef30c7d98fe1355c43c4b719517d9662cfe9bd8",
+      "buggy_bytes": 5130,
+      "fixed_bytes": 4992
+    },
+    {
+      "case_id": "case02_missing_viewport_and_contrast",
+      "app_name": "api-explorer",
+      "title": "Missing mobile viewport meta (980px overflow) and 2.03:1 white-on-mint badge",
+      "description": "Mobile page omits <meta name='viewport'> causing a 980px fallback layout overflow and uses a 2.03:1 white-on-mint (#49cc90) badge failing WCAG AA contrast; fixed with a responsive viewport meta tag and a dark accessible emerald (#065f46, 7.68:1) badge.",
+      "buggy_path": "cases/case02_missing_viewport_and_contrast/buggy.html",
+      "fixed_path": "cases/case02_missing_viewport_and_contrast/fixed.html",
+      "expect_clean": false,
+      "expected_category": "visual_regression",
+      "expected_categories": [
+        "visual_regression"
+      ],
+      "expected_signature": "",
+      "expected_visual_categories": [
+        "horizontal_overflow",
+        "wcag_contrast_fail"
+      ],
+      "min_depth": 1,
+      "viewports": [
+        "desktop",
+        "mobile"
+      ],
+      "vectors": [
+        "states",
+        "viewports"
+      ],
+      "tags": [
+        "missing_viewport_meta",
+        "mobile_overflow",
+        "wcag_contrast"
+      ],
+      "buggy_sha256": "955c22708e15838c9bdb70203659ea6f2922d02baad74d1e3449c43798de7488",
+      "fixed_sha256": "63b80d16f6b9149f7472032b113577031ee9946a769c62cabf38e9c023d52279",
+      "buggy_bytes": 4789,
+      "fixed_bytes": 4718
+    },
+    {
+      "case_id": "case03_gallery_tab_focus_trap",
+      "app_name": "design-gallery",
+      "title": "Modal search bar hijacks Tab/Shift+Tab trapping keyboard focus",
+      "description": "Modal search input calls evt.preventDefault() on Tab/Shift+Tab and re-focuses itself so keyboard users cannot reach filter pills or Close; fixed by restoring natural keyboard focus cycling across all modal controls.",
+      "buggy_path": "cases/case03_gallery_tab_focus_trap/buggy.html",
+      "fixed_path": "cases/case03_gallery_tab_focus_trap/fixed.html",
+      "expect_clean": false,
+      "expected_category": "keyboard_focus_trap",
+      "expected_categories": [
+        "keyboard_focus_trap"
+      ],
+      "expected_signature": "",
+      "expected_visual_categories": [],
+      "min_depth": 1,
+      "viewports": [
+        "desktop"
+      ],
+      "vectors": [
+        "states",
+        "a11y"
+      ],
+      "tags": [
+        "keyboard_focus_trap",
+        "dialog",
+        "a11y"
+      ],
+      "buggy_sha256": "a2a35136e212ca28fc3701f0b98be8311e67ca5a08ba9de4466b23d46a13f2dc",
+      "fixed_sha256": "3331c872d9c6c5589e86cedc34061f7985f738f58a4a2ff076f1155f1056a073",
+      "buggy_bytes": 7623,
+      "fixed_bytes": 7391
+    },
+    {
+      "case_id": "case04_accessible_modal_deep_crash",
+      "app_name": "billing-modal",
+      "title": "Depth-2 TypeError inside an accessible Escape-closable dialog",
+      "description": "Depth-2 stateful workflow where clicking Open Settings opens an accessible closable <dialog> (Escape works cleanly) containing an inner Preview Tax Breakdown button that throws TypeError: Cannot read properties of undefined; fixed with safe optional chaining.",
+      "buggy_path": "cases/case04_accessible_modal_deep_crash/buggy.html",
+      "fixed_path": "cases/case04_accessible_modal_deep_crash/fixed.html",
+      "expect_clean": false,
+      "expected_category": "uncaught_js_exception",
+      "expected_categories": [
+        "uncaught_js_exception"
+      ],
+      "expected_signature": "TypeError",
+      "expected_visual_categories": [],
+      "min_depth": 2,
+      "viewports": [
+        "desktop"
+      ],
+      "vectors": [
+        "states",
+        "a11y"
+      ],
+      "tags": [
+        "depth_2",
+        "accessible_modal",
+        "bfs_state_preservation",
+        "type_error"
+      ],
+      "buggy_sha256": "4daeefb0e568b1fb377182b3e988e59e1d5f8cb91afec7b3332d904b7128e682",
+      "fixed_sha256": "61004710e2a86d00db8e38d94e20a59ddfdda5d35efb10846fdfa5d3678f78ab",
+      "buggy_bytes": 5368,
+      "fixed_bytes": 5352
+    },
+    {
+      "case_id": "case05_standalone_toggle_and_overflow",
+      "app_name": "prefs-panel",
+      "title": "Dead standalone aria-pressed='true' toggle and mobile long-item overflow",
+      "description": "Standalone <button aria-pressed='true'>Mute Alerts</button> refuses to deactivate when clicked alongside a rigid nowrap webhook container that overflows 390px mobile viewports; fixed with a working toggle handler and responsive wrapping container.",
+      "buggy_path": "cases/case05_standalone_toggle_and_overflow/buggy.html",
+      "fixed_path": "cases/case05_standalone_toggle_and_overflow/fixed.html",
+      "expect_clean": false,
+      "expected_category": "dead_click_no_effect",
+      "expected_categories": [
+        "dead_click_no_effect",
+        "visual_regression"
+      ],
+      "expected_signature": "",
+      "expected_visual_categories": [
+        "horizontal_overflow"
+      ],
+      "min_depth": 1,
+      "viewports": [
+        "desktop",
+        "mobile"
+      ],
+      "vectors": [
+        "states",
+        "viewports"
+      ],
+      "tags": [
+        "standalone_aria_pressed",
+        "dead_click",
+        "mobile_overflow"
+      ],
+      "buggy_sha256": "41b0c86c7b25a4efd3df36ec37abbde4c045c0781ec8daa4fa6fa6830e6a5fab",
+      "fixed_sha256": "cc60a76f27c581d543da710c1ab8559ebb4aa01ad22669057541d4899199742d",
+      "buggy_bytes": 4072,
+      "fixed_bytes": 4235
+    },
+    {
+      "case_id": "case06_clean_modern_patterns",
+      "app_name": "modern-clean-portal",
+      "title": "Clean modern web patterns negative control (0 false alerts)",
+      "description": "Clean reference app combining closed <details>, sticky topbar with scrollable content and scroll-padding-top, .sr-only span, wrapped inline <a> siblings, open <details class='dropdown'>, align-items: end header, and a multi-option aria-pressed segmented control. Must produce 0 false alerts across desktop and mobile.",
+      "buggy_path": "cases/case06_clean_modern_patterns/buggy.html",
+      "fixed_path": "cases/case06_clean_modern_patterns/fixed.html",
+      "expect_clean": true,
+      "expected_category": null,
+      "expected_categories": [],
+      "expected_signature": "",
+      "expected_visual_categories": [],
+      "min_depth": 0,
+      "viewports": [
+        "desktop",
+        "mobile"
+      ],
+      "vectors": [
+        "states",
+        "inputs",
+        "viewports",
+        "a11y"
+      ],
+      "tags": [
+        "clean_control",
+        "zero_fp",
+        "modern_patterns",
+        "segmented_control"
+      ],
+      "buggy_sha256": "9a0dcf9158558574f74c1bff6b24b610e9ee2b4ed3859c3d8201e400debf386c",
+      "fixed_sha256": "9a0dcf9158558574f74c1bff6b24b610e9ee2b4ed3859c3d8201e400debf386c",
+      "buggy_bytes": 9788,
+      "fixed_bytes": 9788
+    }
+  ]
+}

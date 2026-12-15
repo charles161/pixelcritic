@@ -1464,7 +1464,9 @@ def test_summary_and_html_show_evidence_levels_classification_grouping_and_hones
         assert "Stress-Induced" in doc
         assert "Newly Discovered" in doc
         assert "Existing Debt" in doc
-        assert "Reproducible Browser Findings" in doc
+        assert "Browser Findings" in doc
+        assert "Reproducible Browser Findings" not in doc
+        assert "2 reproduced, 2 observed" in doc
         assert "span.score" in doc
         assert "#score_1001" in doc and "#score_1002" in doc and "#score_1003" in doc
         assert "30" in doc
@@ -1503,3 +1505,769 @@ def test_summary_and_html_show_evidence_levels_classification_grouping_and_hones
             assert "All Clear" not in doc, f"Must NEVER say 'All Clear' for {label}"
             assert "Incomplete Run" in doc, f"Missing 'Incomplete Run' warning for {label}"
             assert "coverage incomplete" in doc.lower()
+
+
+# ---------------------------------------------------------------------------
+# 6. Exact Py/TS Parity, Read-Only Guard, Report Honesty & Live TS Execution
+# ---------------------------------------------------------------------------
+
+
+def _discover_playwright_node_modules() -> Path | None:
+    """Locate an installed node_modules/@playwright/test directory without hardcoded paths."""
+    import os
+    import shutil
+
+    if shutil.which("node") is None:
+        return None
+
+    env_nm = os.environ.get("PIXELCRITIC_PLAYWRIGHT_NODE_MODULES", "").strip()
+    if env_nm:
+        cand = Path(env_nm)
+        if (cand / "@playwright" / "test" / "cli.js").is_file():
+            return cand
+
+    repo_root = Path(__file__).resolve().parent.parent
+    candidates: list[Path] = [repo_root / "node_modules"]
+    parent = repo_root.parent
+    if parent.is_dir():
+        candidates.append(parent / "node_modules")
+        for child in sorted(parent.iterdir()):
+            if not child.is_dir() or child.name.startswith("."):
+                continue
+            candidates.append(child / "node_modules")
+            try:
+                for sub in sorted(child.iterdir()):
+                    if sub.is_dir() and not sub.name.startswith(".") and sub.name != "node_modules":
+                        candidates.append(sub / "node_modules")
+            except OSError:
+                continue
+
+    npm_bin = shutil.which("npm")
+    if npm_bin:
+        try:
+            npm_root = subprocess.run(
+                [npm_bin, "root", "-g"],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+            if npm_root.returncode == 0 and npm_root.stdout.strip():
+                candidates.append(Path(npm_root.stdout.strip()))
+        except OSError:
+            pass
+
+    for cand in candidates:
+        if (cand / "@playwright" / "test" / "cli.js").is_file():
+            return cand
+    return None
+
+
+def _run_live_ts_repro(
+    spec_path: Path,
+    *,
+    extra_env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    """Execute a generated TypeScript .spec.ts repro LIVE via @playwright/test."""
+    import os
+
+    node_modules = _discover_playwright_node_modules()
+    if node_modules is None:
+        pytest.skip("@playwright/test is not installed in this environment")
+
+    cli_js = node_modules / "@playwright" / "test" / "cli.js"
+    with sync_playwright() as pw:
+        chrome_exe = pw.chromium.executable_path
+
+    work_dir = spec_path.parent
+    cfg_path = work_dir / "playwright.config.mjs"
+    cfg_payload = {
+        "testDir": ".",
+        "retries": 0,
+        "workers": 1,
+        "reporter": "line",
+        "use": {
+            "headless": True,
+            "browserName": "chromium",
+            "launchOptions": {"executablePath": chrome_exe},
+        },
+    }
+    cfg_path.write_text(
+        "export default " + json.dumps(cfg_payload) + ";\n",
+        encoding="utf-8",
+    )
+
+    env = dict(os.environ)
+    existing_node_path = env.get("NODE_PATH", "")
+    env["NODE_PATH"] = (
+        f"{node_modules}{os.pathsep}{existing_node_path}"
+        if existing_node_path
+        else str(node_modules)
+    )
+    if extra_env:
+        env.update(extra_env)
+
+    return subprocess.run(
+        ["node", str(cli_js), "test", "--config", str(cfg_path), spec_path.name],
+        cwd=str(work_dir),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=90,
+        check=False,
+    )
+
+
+def test_fill_resilient_uses_native_prototype_setter_in_py_and_ts(tmp_path: Path) -> None:
+    """Fallback fill must invoke HTMLInputElement/HTMLTextAreaElement prototype setters for React/Vue."""
+    finding = _make_finding(
+        finding_id="PC-FILL-PROTO",
+        category="uncaught_js_exception",
+        title="React-controlled numeric input crashes on invalid value",
+        url="http://127.0.0.1:4173/",
+        minimal_steps=(
+            ActionStep(kind="goto", value="http://127.0.0.1:4173/"),
+            ActionStep(kind="fill", selector="#qty", value="not-a-number"),
+        ),
+    )
+    py_code = generate_python_repro(finding, "http://127.0.0.1:4173/")
+    ts_code = generate_typescript_repro(finding, "http://127.0.0.1:4173/")
+    ast.parse(py_code)
+
+    for code in (py_code, ts_code):
+        assert "HTMLInputElement" in code
+        assert "HTMLTextAreaElement" in code
+        assert "getOwnPropertyDescriptor" in code
+        assert "desc.set.call(el, val)" in code
+
+    # Live React _valueTracker check:
+    # React overrides instance `value` setter so naive `el.value = val` updates tracker and swallows `input`.
+    # Only calling HTMLInputElement.prototype's native setter leaves tracker stale so React fires onChange!
+    html_file = tmp_path / "react_controlled.html"
+    buggy_html = """<!doctype html>
+<html lang="en"><body>
+  <input id="qty" type="number" value="5" />
+  <script>
+    const el = document.getElementById("qty");
+    const nativeDesc = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value");
+    let reactTracker = "5";
+    Object.defineProperty(el, "value", {
+      configurable: true,
+      get() { return nativeDesc.get.call(this); },
+      set(v) {
+        nativeDesc.set.call(this, v);
+        reactTracker = nativeDesc.get.call(this);
+      },
+    });
+    el.addEventListener("input", () => {
+      const current = nativeDesc.get.call(el);
+      if (current !== reactTracker) {
+        reactTracker = current;
+        throw new Error("REACT_CONTROLLED_CHANGE_CRASH");
+      }
+    });
+  </script>
+</body></html>
+"""
+    fixed_html = buggy_html.replace(
+        'throw new Error("REACT_CONTROLLED_CHANGE_CRASH");',
+        'el.dataset.handled = "ok";',
+    )
+    html_file.write_text(buggy_html, encoding="utf-8")
+    target_uri = html_file.resolve().as_uri()
+
+    live_finding = _make_finding(
+        finding_id="PC-FILL-PROTO-LIVE",
+        category="uncaught_js_exception",
+        title="React-controlled numeric input crashes on invalid value",
+        url=target_uri,
+        evidence={"error": "Error: REACT_CONTROLLED_CHANGE_CRASH"},
+        minimal_steps=(
+            ActionStep(kind="goto", value=target_uri),
+            ActionStep(kind="fill", selector="#qty", value="not-a-number"),
+        ),
+    )
+    repro_py = Path(export_repros([live_finding], target_uri, tmp_path / "repros_proto")[0].repro_py_path or "")
+
+    r_fail = subprocess.run([sys.executable, str(repro_py)], capture_output=True, text=True, timeout=60, check=False)
+    assert r_fail.returncode != 0, f"Expected React native-setter crash, stdout={r_fail.stdout}"
+    assert "REACT_CONTROLLED_CHANGE_CRASH" in r_fail.stderr
+
+    html_file.write_text(fixed_html, encoding="utf-8")
+    r_pass = subprocess.run([sys.executable, str(repro_py)], capture_output=True, text=True, timeout=60, check=False)
+    assert r_pass.returncode == 0, r_pass.stderr
+
+
+def test_python_dirty_data_repro_skips_nowrap_nav_links_parity(tmp_path: Path) -> None:
+    """Python _APPLY_DIRTY_DATA_REPRO_JS must skip white-space:nowrap nav links matching adversary.py & TS."""
+    finding = _make_finding(
+        finding_id="PC-DIRTY-NAV",
+        category="visual_regression",
+        visual_category="horizontal_overflow",
+        title="Dirty data skips nowrap nav links",
+        viewport="mobile",
+        url="http://127.0.0.1:4173/",
+        minimal_steps=(
+            ActionStep(kind="set_viewport", value="mobile", meta={"width": 390, "height": 844}),
+            ActionStep(kind="goto", value="http://127.0.0.1:4173/"),
+            ActionStep(kind="inject_dirty_data", value="long_copy", vector="dirty_data"),
+        ),
+    )
+    py_code = generate_python_repro(finding, "http://127.0.0.1:4173/")
+    ts_code = generate_typescript_repro(finding, "http://127.0.0.1:4173/")
+    ast.parse(py_code)
+
+    for code in (py_code, ts_code):
+        assert "closest('header, nav')" in code
+        assert "whiteSpace === 'nowrap'" in code
+
+    # Live mobile 390px page: nowrap nav links stay short (no overflow!) while body links wrap cleanly.
+    html_file = tmp_path / "nowrap_nav.html"
+    html_file.write_text(
+        """<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <style>
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: sans-serif; }
+    header nav { display: flex; gap: 12px; padding: 12px; background: #111; }
+    header nav a { color: #fff; text-decoration: none; white-space: nowrap; font-size: 16px; }
+    main { padding: 16px; }
+    main a { overflow-wrap: anywhere; }
+  </style>
+</head>
+<body>
+  <header>
+    <nav>
+      <a href="#home">Home</a>
+      <a href="#docs">Docs</a>
+      <a href="#pricing">Pricing</a>
+      <a href="#login">Sign in</a>
+    </nav>
+  </header>
+  <main>
+    <p><a id="body-link" href="#details">Details</a></p>
+  </main>
+</body>
+</html>
+""",
+        encoding="utf-8",
+    )
+    target_uri = html_file.resolve().as_uri()
+    live_f = _make_finding(
+        finding_id="PC-DIRTY-NAV-LIVE",
+        category="visual_regression",
+        visual_category="horizontal_overflow",
+        title="Nowrap nav link parity check",
+        viewport="mobile",
+        url=target_uri,
+        minimal_steps=(
+            ActionStep(kind="set_viewport", value="mobile", meta={"width": 390, "height": 844}),
+            ActionStep(kind="goto", value=target_uri),
+            ActionStep(kind="inject_dirty_data", value="long_copy", vector="dirty_data"),
+        ),
+    )
+    repro_py = Path(export_repros([live_f], target_uri, tmp_path / "repros_nav")[0].repro_py_path or "")
+    res = subprocess.run([sys.executable, str(repro_py)], capture_output=True, text=True, timeout=60, check=False)
+    assert res.returncode == 0, f"Nowrap nav links should not be expanded into overflow:\n{res.stderr}"
+
+
+def test_select_fallback_excludes_disabled_optgroup_in_py_and_ts(tmp_path: Path) -> None:
+    """Both Py & TS select fallback helpers must exclude options inside <optgroup disabled>."""
+    finding = _make_finding(
+        finding_id="PC-OPTGROUP-001",
+        category="uncaught_js_exception",
+        title="Select strategy skips disabled optgroups",
+        url="http://127.0.0.1:4173/",
+        minimal_steps=(
+            ActionStep(kind="goto", value="http://127.0.0.1:4173/"),
+            ActionStep(kind="select", selector="#tier", value="first", meta={"select_strategy": "first"}),
+            ActionStep(kind="select", selector="#tier", value="last", meta={"select_strategy": "last"}),
+        ),
+    )
+    py_code = generate_python_repro(finding, "http://127.0.0.1:4173/")
+    ts_code = generate_typescript_repro(finding, "http://127.0.0.1:4173/")
+    ast.parse(py_code)
+
+    for code in (py_code, ts_code):
+        assert "optgroup[disabled]" in code
+
+    html_file = tmp_path / "optgroup_select.html"
+    buggy_html = """<!doctype html>
+<html lang="en"><body>
+  <select id="tier">
+    <optgroup label="Legacy" disabled>
+      <option value="legacy-first">Legacy First</option>
+    </optgroup>
+    <option value="active-first">Active First</option>
+    <option value="active-last">Active Last</option>
+    <optgroup label="Deprecated" disabled>
+      <option value="deprecated-last">Deprecated Last</option>
+    </optgroup>
+  </select>
+  <script>
+    const seen = [];
+    document.getElementById("tier").addEventListener("change", (e) => {
+      seen.push(e.target.value);
+      if (e.target.value === "active-last") {
+        throw new Error("ACTIVE_LAST_SELECTED_BUG");
+      }
+    });
+  </script>
+</body></html>
+"""
+    fixed_html = buggy_html.replace('throw new Error("ACTIVE_LAST_SELECTED_BUG");', "")
+    html_file.write_text(buggy_html, encoding="utf-8")
+    target_uri = html_file.resolve().as_uri()
+
+    live_f = _make_finding(
+        finding_id="PC-OPTGROUP-LIVE",
+        category="uncaught_js_exception",
+        title="Disabled optgroup skip selects active-last",
+        url=target_uri,
+        evidence={"error": "Error: ACTIVE_LAST_SELECTED_BUG"},
+        minimal_steps=(
+            ActionStep(kind="goto", value=target_uri),
+            ActionStep(kind="select", selector="#tier", value="first", meta={"select_strategy": "first"}),
+            ActionStep(kind="select", selector="#tier", value="last", meta={"select_strategy": "last"}),
+        ),
+    )
+    repro_py = Path(export_repros([live_f], target_uri, tmp_path / "repros_optgroup")[0].repro_py_path or "")
+
+    r_fail = subprocess.run([sys.executable, str(repro_py)], capture_output=True, text=True, timeout=60, check=False)
+    assert r_fail.returncode != 0 and "ACTIVE_LAST_SELECTED_BUG" in r_fail.stderr
+
+    html_file.write_text(fixed_html, encoding="utf-8")
+    r_pass = subprocess.run([sys.executable, str(repro_py)], capture_output=True, text=True, timeout=60, check=False)
+    assert r_pass.returncode == 0, r_pass.stderr
+
+
+def test_modal_unclosable_verifies_close_button_after_escape_in_py_and_ts(tmp_path: Path) -> None:
+    """If Escape leaves modal open, both Py & TS repros must also attempt visible close buttons."""
+    finding = _make_finding(
+        finding_id="PC-MODAL-CLOSE",
+        category="modal_unclosable",
+        severity="critical",
+        title="Modal close button verification",
+        url="http://127.0.0.1:4173/",
+        selector="#dlg",
+        minimal_steps=(
+            ActionStep(kind="goto", value="http://127.0.0.1:4173/"),
+            ActionStep(kind="click", selector="#open-dlg"),
+        ),
+    )
+    py_code = generate_python_repro(finding, "http://127.0.0.1:4173/")
+    ts_code = generate_typescript_repro(finding, "http://127.0.0.1:4173/")
+    ast.parse(py_code)
+
+    for code in (py_code, ts_code):
+        normalized = code.replace('\\"', '"')
+        assert 'button[aria-label*="close" i]' in normalized
+        assert 'button[title*="close" i]' in normalized
+        assert '[data-dismiss="modal"]' in normalized
+        assert '[data-bs-dismiss="modal"]' in normalized
+        assert ".modal-close" in normalized
+
+    html_file = tmp_path / "modal_close_btn.html"
+    # Ignores Escape AND close button is broken -> MUST FAIL
+    broken_close_html = """<!doctype html>
+<html lang="en"><body>
+  <button id="open-dlg" type="button">Open</button>
+  <div id="dlg" role="dialog" style="display:none">
+    <p>Dialog body</p>
+    <button id="broken-x" type="button" aria-label="Close dialog">×</button>
+  </div>
+  <script>
+    document.getElementById("open-dlg").addEventListener("click", () => {
+      document.getElementById("dlg").style.display = "block";
+    });
+  </script>
+</body></html>
+"""
+    # Ignores Escape BUT working aria-label close button dismisses modal -> MUST PASS (parity with adversary.py)
+    working_close_aria_html = """<!doctype html>
+<html lang="en"><body>
+  <button id="open-dlg" type="button">Open</button>
+  <div id="dlg" role="dialog" style="display:none">
+    <p>Dialog body</p>
+    <button id="ok-x" type="button" aria-label="Close dialog">×</button>
+  </div>
+  <script>
+    const dlg = document.getElementById("dlg");
+    document.getElementById("open-dlg").addEventListener("click", () => { dlg.style.display = "block"; });
+    document.getElementById("ok-x").addEventListener("click", () => { dlg.style.display = "none"; });
+  </script>
+</body></html>
+"""
+    # Ignores Escape BUT working text "Cancel" button dismisses modal -> MUST PASS
+    working_close_text_html = """<!doctype html>
+<html lang="en"><body>
+  <button id="open-dlg" type="button">Open</button>
+  <div id="dlg" role="dialog" style="display:none">
+    <p>Dialog body</p>
+    <button id="cancel-btn" type="button">Cancel</button>
+  </div>
+  <script>
+    const dlg = document.getElementById("dlg");
+    document.getElementById("open-dlg").addEventListener("click", () => { dlg.style.display = "block"; });
+    document.getElementById("cancel-btn").addEventListener("click", () => { dlg.style.display = "none"; });
+  </script>
+</body></html>
+"""
+    target_uri = html_file.resolve().as_uri()
+    live_f = _make_finding(
+        finding_id="PC-MODAL-CLOSE-LIVE",
+        category="modal_unclosable",
+        severity="critical",
+        title="Modal close button verification",
+        url=target_uri,
+        selector="#dlg",
+        minimal_steps=(
+            ActionStep(kind="goto", value=target_uri),
+            ActionStep(kind="click", selector="#open-dlg"),
+        ),
+    )
+    exported_modal = export_repros([live_f], target_uri, tmp_path / "repros_modal_close")
+    repro_py = Path(exported_modal[0].repro_py_path or "")
+    repro_ts = Path(exported_modal[0].repro_ts_path or "")
+
+    html_file.write_text(broken_close_html, encoding="utf-8")
+    r_broken = subprocess.run([sys.executable, str(repro_py)], capture_output=True, text=True, timeout=60, check=False)
+    assert r_broken.returncode != 0 and "AssertionError" in r_broken.stderr
+    r_ts_broken = _run_live_ts_repro(repro_ts)
+    assert r_ts_broken.returncode != 0, f"TS modal repro should fail when close button is broken:\n{r_ts_broken.stdout}"
+
+    html_file.write_text(working_close_aria_html, encoding="utf-8")
+    r_aria = subprocess.run([sys.executable, str(repro_py)], capture_output=True, text=True, timeout=60, check=False)
+    assert r_aria.returncode == 0, f"Working aria-label Close button should dismiss modal:\n{r_aria.stderr}"
+    r_ts_aria = _run_live_ts_repro(repro_ts)
+    assert r_ts_aria.returncode == 0, f"TS modal repro should pass when close button dismisses modal:\n{r_ts_aria.stdout}\n{r_ts_aria.stderr}"
+
+    html_file.write_text(working_close_text_html, encoding="utf-8")
+    r_text = subprocess.run([sys.executable, str(repro_py)], capture_output=True, text=True, timeout=60, check=False)
+    assert r_text.returncode == 0, f"Working Cancel button should dismiss modal:\n{r_text.stderr}"
+
+
+def test_keyboard_focus_trap_ab_cycle_detection_in_py_and_live_ts(tmp_path: Path) -> None:
+    """2-element cycle A B A B A B A B on a 4-control page MUST fail in BOTH Py & live TS repros, then pass when fixed."""
+    html_file = tmp_path / "focus_cycle.html"
+    trapped_html = """<!doctype html>
+<html lang="en"><body>
+  <main>
+    <button id="btn-a" type="button">Button A</button>
+    <button id="btn-b" type="button">Button B</button>
+    <button id="btn-c" type="button">Button C</button>
+    <button id="btn-d" type="button">Button D</button>
+  </main>
+  <script>
+    const a = document.getElementById("btn-a");
+    const b = document.getElementById("btn-b");
+    b.addEventListener("keydown", (e) => {
+      if (e.key === "Tab" && !e.shiftKey) {
+        e.preventDefault();
+        a.focus();
+      }
+    });
+  </script>
+</body></html>
+"""
+    fixed_html = """<!doctype html>
+<html lang="en"><body>
+  <main>
+    <button id="btn-a" type="button">Button A</button>
+    <button id="btn-b" type="button">Button B</button>
+    <button id="btn-c" type="button">Button C</button>
+    <button id="btn-d" type="button">Button D</button>
+  </main>
+</body></html>
+"""
+    html_file.write_text(trapped_html, encoding="utf-8")
+    target_uri = html_file.resolve().as_uri()
+
+    finding = _make_finding(
+        finding_id="PC-CYCLE-AB",
+        category="keyboard_focus_trap",
+        severity="critical",
+        title="Keyboard focus cycles A B A B ignoring C and D",
+        url=target_uri,
+        minimal_steps=(
+            ActionStep(kind="goto", value=target_uri),
+            ActionStep(kind="keyboard_tab_probe", value="12", vector="a11y"),
+        ),
+    )
+
+    exported = export_repros([finding], target_uri, tmp_path / "repros_cycle")
+    repro_py = Path(exported[0].repro_py_path or "")
+    repro_ts = Path(exported[0].repro_ts_path or "")
+    ast.parse(repro_py.read_text(encoding="utf-8"))
+
+    # 1) Live Python check on A B A B A B A B cycle
+    r_py_trap = subprocess.run([sys.executable, str(repro_py)], capture_output=True, text=True, timeout=60, check=False)
+    assert r_py_trap.returncode != 0, f"Py repro missed A B A B focus trap:\n{r_py_trap.stdout}"
+    assert "focus_cycle_2_elements" in r_py_trap.stderr
+
+    # 2) Live TypeScript execution check on A B A B A B A B cycle!
+    r_ts_trap = _run_live_ts_repro(repro_ts)
+    ts_trap_out = r_ts_trap.stdout + "\n" + r_ts_trap.stderr
+    assert r_ts_trap.returncode != 0, f"TS repro missed A B A B focus trap:\n{ts_trap_out}"
+    assert "focus_cycle_2_elements" in ts_trap_out, f"Expected focus_cycle_2_elements in TS output:\n{ts_trap_out}"
+
+    # 3) Fix the trap -> BOTH Py and TS repros MUST pass (exit 0)!
+    html_file.write_text(fixed_html, encoding="utf-8")
+
+    r_py_ok = subprocess.run([sys.executable, str(repro_py)], capture_output=True, text=True, timeout=60, check=False)
+    assert r_py_ok.returncode == 0, f"Fixed page failed Py focus check:\n{r_py_ok.stderr}"
+
+    r_ts_ok = _run_live_ts_repro(repro_ts)
+    assert r_ts_ok.returncode == 0, f"Fixed page failed TS focus check:\n{r_ts_ok.stdout}\n{r_ts_ok.stderr}"
+
+
+def test_read_only_http_mutation_guard_blocks_post_in_safe_mode_and_storage_state(
+    tmp_path: Path,
+) -> None:
+    """Generated Py & TS repros must block POST/PUT/PATCH/DELETE when SAFE_MODE or STORAGE_STATE is active."""
+    import http.server
+    import os
+    import threading
+
+    sample = _make_finding(
+        finding_id="PC-GUARD-001",
+        category="uncaught_js_exception",
+        title="Checkout mutation guard check",
+        url="http://127.0.0.1:4173/",
+        minimal_steps=(ActionStep(kind="goto", value="http://127.0.0.1:4173/"),),
+    )
+    py_code = generate_python_repro(sample, "http://127.0.0.1:4173/")
+    ts_code = generate_typescript_repro(sample, "http://127.0.0.1:4173/")
+    ast.parse(py_code)
+
+    for code in (py_code, ts_code):
+        assert "PIXELCRITIC_ALLOW_MUTATIONS" in code
+        assert "PIXELCRITIC_SAFE_MODE" in code
+        assert "ALLOW_MUTATIONS" in code
+        assert "X-PixelCritic-SafeMode-Blocked" in code
+        assert "POST" in code and "DELETE" in code
+
+    post_hits: list[str] = []
+    page_bytes = b"""<!doctype html>
+<html lang="en"><body>
+  <button id="checkout" type="button">Checkout</button>
+  <p id="res"></p>
+  <script>
+    document.getElementById("checkout").addEventListener("click", async () => {
+      const resp = await fetch("/api/checkout", { method: "POST", body: "{}" });
+      document.getElementById("res").textContent = String(resp.status);
+    });
+  </script>
+</body></html>
+"""
+
+    class _MutationHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(page_bytes)))
+            self.end_headers()
+            self.wfile.write(page_bytes)
+
+        def do_POST(self) -> None:  # noqa: N802
+            post_hits.append(self.path)
+            body = b'{"ok":true}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, _fmt: str, *_args: object) -> None:
+            return
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _MutationHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        url = f"http://127.0.0.1:{port}/"
+        live_f = _make_finding(
+            finding_id="PC-GUARD-LIVE",
+            category="uncaught_js_exception",
+            title="Checkout POST guard verification",
+            url=url,
+            minimal_steps=(
+                ActionStep(kind="goto", value=url),
+                ActionStep(kind="click", selector="#checkout"),
+            ),
+        )
+        exported_guard = export_repros([live_f], url, tmp_path / "repros_guard")
+        repro_py = Path(exported_guard[0].repro_py_path or "")
+        repro_ts = Path(exported_guard[0].repro_ts_path or "")
+
+        base_env = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in ("PIXELCRITIC_SAFE_MODE", "PIXELCRITIC_ALLOW_MUTATIONS", "PIXELCRITIC_STORAGE_STATE")
+        }
+
+        # 1) Default local repro (no SAFE_MODE, no STORAGE_STATE) -> POST reaches local fixture
+        post_hits.clear()
+        r_default = subprocess.run([sys.executable, str(repro_py)], env=base_env, capture_output=True, text=True, timeout=60, check=False)
+        assert r_default.returncode == 0, r_default.stderr
+        assert len(post_hits) == 1, f"Default local repro should allow local POST, got {post_hits}"
+
+        # 2) PIXELCRITIC_SAFE_MODE=1 -> POST MUST be blocked!
+        post_hits.clear()
+        safe_env = dict(base_env, PIXELCRITIC_SAFE_MODE="1")
+        r_safe = subprocess.run([sys.executable, str(repro_py)], env=safe_env, capture_output=True, text=True, timeout=60, check=False)
+        assert r_safe.returncode == 0, r_safe.stderr
+        assert len(post_hits) == 0, f"PIXELCRITIC_SAFE_MODE=1 MUST block POST, got {post_hits}"
+
+        # 3) STORAGE_STATE set (authenticated run) -> POST MUST be blocked unless ALLOW_MUTATIONS=1!
+        storage_file = tmp_path / "auth.json"
+        storage_file.write_text(json.dumps({"cookies": [], "origins": []}), encoding="utf-8")
+        post_hits.clear()
+        auth_env = dict(base_env, PIXELCRITIC_STORAGE_STATE=str(storage_file))
+        r_auth = subprocess.run([sys.executable, str(repro_py)], env=auth_env, capture_output=True, text=True, timeout=60, check=False)
+        assert r_auth.returncode == 0, r_auth.stderr
+        assert len(post_hits) == 0, f"STORAGE_STATE run MUST block POST by default, got {post_hits}"
+
+        # 4) Explicit opt-in PIXELCRITIC_ALLOW_MUTATIONS=1 overrides SAFE_MODE / STORAGE_STATE
+        post_hits.clear()
+        allow_env = dict(base_env, PIXELCRITIC_SAFE_MODE="1", PIXELCRITIC_ALLOW_MUTATIONS="1")
+        r_allow = subprocess.run([sys.executable, str(repro_py)], env=allow_env, capture_output=True, text=True, timeout=60, check=False)
+        assert r_allow.returncode == 0, r_allow.stderr
+        assert len(post_hits) == 1, f"PIXELCRITIC_ALLOW_MUTATIONS=1 should allow POST, got {post_hits}"
+
+        # 5) Live TypeScript repro MUST ALSO block POST under PIXELCRITIC_SAFE_MODE=1!
+        post_hits.clear()
+        r_ts_safe = _run_live_ts_repro(
+            repro_ts,
+            extra_env={"PIXELCRITIC_SAFE_MODE": "1", "PIXELCRITIC_ALLOW_MUTATIONS": ""},
+        )
+        assert r_ts_safe.returncode == 0, f"TS safe-mode repro failed:\n{r_ts_safe.stdout}\n{r_ts_safe.stderr}"
+        assert len(post_hits) == 0, f"TS PIXELCRITIC_SAFE_MODE=1 MUST block POST, got {post_hits}"
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_honest_report_counts_and_benchmark_contact_sheet_title(tmp_path: Path) -> None:
+    """Reports must say Browser Findings with exact reproduced/observed counts, and benchmark sheet must use honest title."""
+    import inspect
+    from scripts.fuzz_benchmark import compose_proof_contact_sheet
+
+    sig = inspect.signature(compose_proof_contact_sheet)
+    assert sig.parameters["title"].default == "PixelCritic Fuzz — Benchmark Verification Contact Sheet"
+
+    obs_only = FuzzSummary(
+        target="http://127.0.0.1:4173/",
+        seed=99,
+        vectors=("states",),
+        viewports=("desktop",),
+        states_explored=3,
+        entry_points_discovered=5,
+        actions_executed=8,
+        findings=(
+            _make_finding(
+                finding_id="PC-OBS-1",
+                category="console_error",
+                severity="minor",
+                title="Observed warning only",
+                evidence_level="observed",
+                minimal_steps=(ActionStep(kind="goto", value="http://127.0.0.1:4173/"),),
+            ),
+        ),
+        duration_ms=250.0,
+    )
+    written = write_fuzz_artifacts(obs_only, tmp_path / "obs_only")
+    md = Path(written.summary_md_path or "").read_text(encoding="utf-8")
+    html = Path(written.report_html_path or "").read_text(encoding="utf-8")
+
+    for doc in (md, html):
+        assert "Browser Findings" in doc
+        assert "Reproducible Browser Findings" not in doc
+        assert "0 reproduced, 1 observed" in doc
+
+
+def test_live_typescript_repro_fails_on_buggy_html_and_passes_when_fixed(tmp_path: Path) -> None:
+    """Execute a generated TypeScript .spec.ts repro LIVE via @playwright/test on buggy (fail) and fixed (pass) HTML."""
+    html_file = tmp_path / "ts_coupon_app.html"
+    buggy_html = """<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>TS Coupon Demo</title></head>
+<body>
+  <main>
+    <input id="coupon" type="text" placeholder="Enter coupon" />
+    <button id="apply-btn" type="button">Apply</button>
+    <p id="status"></p>
+  </main>
+  <script>
+    document.getElementById("apply-btn").addEventListener("click", () => {
+      const code = document.getElementById("coupon").value;
+      if (code === "CRASH") {
+        const broken = null;
+        broken.applyDiscount();
+      }
+      document.getElementById("status").textContent = "Applied: " + code;
+    });
+  </script>
+</body>
+</html>
+"""
+    fixed_html = """<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>TS Coupon Demo</title></head>
+<body>
+  <main>
+    <input id="coupon" type="text" placeholder="Enter coupon" />
+    <button id="apply-btn" type="button">Apply</button>
+    <p id="status"></p>
+  </main>
+  <script>
+    document.getElementById("apply-btn").addEventListener("click", () => {
+      const code = document.getElementById("coupon").value;
+      document.getElementById("status").textContent = "Applied: " + code;
+    });
+  </script>
+</body>
+</html>
+"""
+    html_file.write_text(buggy_html, encoding="utf-8")
+    target_uri = html_file.resolve().as_uri()
+
+    finding = _make_finding(
+        finding_id="PC-LIVE-TS-001",
+        category="uncaught_js_exception",
+        severity="critical",
+        title="Coupon CRASH triggers uncaught TypeError in TS repro",
+        url=target_uri,
+        selector="#apply-btn",
+        evidence={"error": "TypeError: Cannot read properties of null (reading 'applyDiscount')"},
+        minimal_steps=(
+            ActionStep(kind="goto", value=target_uri),
+            ActionStep(kind="fill", selector="#coupon", value="CRASH"),
+            ActionStep(kind="click", selector="#apply-btn"),
+        ),
+    )
+
+    exported = export_repros([finding], target_uri, tmp_path / "repros_ts_live")
+    repro_ts = Path(exported[0].repro_ts_path or "")
+    assert repro_ts.is_file()
+
+    # 1) Buggy HTML -> MUST fail with non-zero exit code AND expected failure message!
+    buggy_run = _run_live_ts_repro(repro_ts)
+    buggy_out = buggy_run.stdout + "\n" + buggy_run.stderr
+    assert buggy_run.returncode != 0, f"Expected TS repro to FAIL on buggy HTML:\n{buggy_out}"
+    assert "Reproduced expected uncaught JS exception" in buggy_out, (
+        f"Expected failure message missing in TS output:\n{buggy_out}"
+    )
+    assert "applyDiscount" in buggy_out
+
+    # 2) Fixed HTML -> re-running the exact same .spec.ts MUST pass (exit 0)!
+    html_file.write_text(fixed_html, encoding="utf-8")
+    fixed_run = _run_live_ts_repro(repro_ts)
+    assert fixed_run.returncode == 0, (
+        f"Expected TS repro to PASS on fixed HTML (rc={fixed_run.returncode}):\n"
+        f"STDOUT:\n{fixed_run.stdout}\nSTDERR:\n{fixed_run.stderr}"
+    )

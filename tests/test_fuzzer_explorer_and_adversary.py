@@ -1292,6 +1292,110 @@ def test_is_localhost_url_and_mutation_guard_blocks_http_mutations(
     assert open_guard["installed"] is False
 
 
+def test_mutation_guard_blocks_cross_origin_http_mutations(
+    page: Page,
+    local_server_url: str,
+) -> None:
+    """Safe-mode mutation guard must block POST/PUT/PATCH/DELETE across BOTH same-origin AND cross-origin hosts."""
+    cross_mutations: list[tuple[str, str]] = []
+
+    class _CrossOriginHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+        def _cors(self) -> None:
+            origin = self.headers.get("Origin", "*")
+            self.send_header("Access-Control-Allow-Origin", origin)
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
+            self.send_header("Access-Control-Allow-Headers", "Content-Type")
+
+        def do_OPTIONS(self) -> None:  # noqa: N802
+            self.send_response(204)
+            self._cors()
+            self.end_headers()
+
+        def _mut(self, method: str) -> None:
+            length = int(self.headers.get("Content-Length", "0") or "0")
+            if length > 0:
+                self.rfile.read(length)
+            cross_mutations.append((method, self.path))
+            body = json.dumps({"ok": True, "method": method}).encode("utf-8")
+            self.send_response(200)
+            self._cors()
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_POST(self) -> None:  # noqa: N802
+            self._mut("POST")
+
+        def do_PUT(self) -> None:  # noqa: N802
+            self._mut("PUT")
+
+        def do_PATCH(self) -> None:  # noqa: N802
+            self._mut("PATCH")
+
+        def do_DELETE(self) -> None:  # noqa: N802
+            self._mut("DELETE")
+
+        def do_GET(self) -> None:  # noqa: N802
+            body = json.dumps({"read": True}).encode("utf-8")
+            self.send_response(200)
+            self._cors()
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    other_server = _ThreadingHTTPServer(("127.0.0.1", 0), _CrossOriginHandler)
+    other_port = other_server.server_address[1]
+    other_origin = f"http://127.0.0.1:{other_port}"
+    t = threading.Thread(target=other_server.serve_forever, daemon=True)
+    t.start()
+    try:
+        page.goto(f"{local_server_url}/")
+        guard = install_mutation_guard(
+            page,
+            target_origin=local_server_url,
+            allow_mutations=False,
+            block_http_mutations=True,
+        )
+        assert guard["installed"] is True
+
+        # Cross-origin GET still passes through normally
+        get_status = page.evaluate(
+            "async (u) => { const r = await fetch(u + '/read'); return r.status; }",
+            other_origin,
+        )
+        assert get_status == 200
+        assert guard["stats"]["blocked"] == 0
+
+        # Cross-origin POST, PUT, PATCH, DELETE are ALL blocked with 403 + safe-mode header
+        for idx, method in enumerate(("POST", "PUT", "PATCH", "DELETE"), start=1):
+            res = page.evaluate(
+                """async ([u, m]) => {
+                  const r = await fetch(u + '/ext/mutate', { method: m, body: 'payload' });
+                  return {
+                    status: r.status,
+                    blockedHeader: r.headers.get('X-PixelCritic-SafeMode-Blocked'),
+                    body: await r.json(),
+                  };
+                }""",
+                [other_origin, method],
+            )
+            assert res["status"] == 403
+            assert res["blockedHeader"] == "1"
+            assert res["body"] == {"blocked_by": "pixelcritic_safe_mode"}
+            assert guard["stats"]["blocked"] == idx
+
+        assert cross_mutations == [], f"Cross-origin mutations must never reach remote server: {cross_mutations}"
+    finally:
+        clear_mutation_guard(page)
+        other_server.shutdown()
+        other_server.server_close()
+
+
 def test_discover_entry_points_propagates_destructive_form_to_children(page: Page) -> None:
     page.set_content(
         """<!doctype html>

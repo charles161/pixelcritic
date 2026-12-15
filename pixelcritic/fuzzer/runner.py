@@ -132,7 +132,7 @@ def _new_context_and_page(
     w, h, is_mobile = VIEWPORT_PRESETS.get(viewport_key, (1440, 900, False))
     ctx_kwargs: dict[str, Any] = {
         "viewport": {"width": int(w), "height": int(h)},
-        "device_scale_factor": 1,
+        "device_scale_factor": 2 if is_mobile else 1,
         "is_mobile": bool(is_mobile),
         "has_touch": bool(is_mobile),
         "color_scheme": color_scheme,
@@ -525,7 +525,7 @@ def fuzz_target(
         )
 
     effective_allow_network = bool(cfg.allow_network or is_http)
-    block_http_mutations = bool(cfg.safe_mode and not cfg.allow_mutations and not is_local)
+    block_http_mutations = bool(cfg.safe_mode and not cfg.allow_mutations)
 
     out_path: Path | None = Path(cfg.out_dir) if cfg.out_dir else None
     if out_path is not None:
@@ -871,13 +871,11 @@ def fuzz_target(
                                             page_errors=len(tel2.page_errors),
                                         )
 
-                                a11y_res: dict[str, Any] | None = None
-                                if (
-                                    "a11y" in resolved_vectors
-                                    and (exec_res.get("dialog_opened") or _find_open_modal_count(page) > 0)
-                                ):
-                                    a11y_res = run_keyboard_a11y_probe(page, max_tabs=16)
+                                modal_opened_now = bool(
+                                    exec_res.get("dialog_opened") or _find_open_modal_count(page) > 0
+                                )
 
+                                # 1. Compute state hash while any newly opened modal is STILL OPEN
                                 state_h = compute_state_hash(page)
                                 state_key = f"{vp_key}:{state_h}"
                                 is_new_state = state_key not in visited_states
@@ -885,6 +883,7 @@ def fuzz_target(
                                     visited_states.add(state_key)
                                     vp_states_visited += 1
 
+                                # 2. Evaluate visual findings + broken assets while modal is STILL OPEN
                                 _record_findings(
                                     page,
                                     evaluate_action_exploits(
@@ -900,11 +899,11 @@ def fuzz_target(
                                         baseline_snapshot=vp_baseline,
                                         include_taste=cfg.include_taste,
                                         click_probe=click_eval,
-                                        a11y_probe=a11y_res,
+                                        a11y_probe=None,
                                     ),
                                 )
 
-                                # TRUE MULTI-STEP BFS ENQUEUE: push newly revealed safe controls!
+                                # 3. TRUE MULTI-STEP BFS ENQUEUE while modal is STILL OPEN!
                                 if is_new_state and next_depth < cfg.max_depth and vp_states_visited < cfg.max_states:
                                     sub_eps = [
                                         se
@@ -935,6 +934,21 @@ def fuzz_target(
                                                 seen_sels | {se.selector for se in newly_revealed},
                                             )
                                         )
+
+                                # 4. Run keyboard a11y/Escape probe AFTER visual + BFS enqueue so closing
+                                #    working accessible modals never hides their interior controls!
+                                if "a11y" in resolved_vectors and modal_opened_now:
+                                    a11y_res = run_keyboard_a11y_probe(page, max_tabs=16)
+                                    _record_findings(
+                                        page,
+                                        evaluate_keyboard_a11y_probe(
+                                            a11y_res,
+                                            viewport=vp_key,
+                                            url=page.url or goto_url,
+                                            vector="states",
+                                            steps=trace,
+                                        ),
+                                    )
 
                     # ---------------------------------------------------------------
                     # Vector 2: Deterministic Typed Adversarial Input Fuzzing

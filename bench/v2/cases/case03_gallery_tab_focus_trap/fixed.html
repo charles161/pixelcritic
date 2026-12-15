@@ -1,0 +1,235 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Design Gallery - Pattern Catalog</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #f8fafc;
+      --surface: #ffffff;
+      --border: #cbd5e1;
+      --ink: #0f172a;
+      --muted: #334155;
+      --accent: #1d4ed8;
+      --accent-ink: #ffffff;
+      --pill-bg: #e2e8f0;
+      --pill-ink: #0f172a;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0b1120;
+        --surface: #111827;
+        --border: #334155;
+        --ink: #f8fafc;
+        --muted: #cbd5e1;
+        --accent: #2563eb;
+        --accent-ink: #ffffff;
+        --pill-bg: #1e293b;
+        --pill-ink: #f8fafc;
+      }
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: system-ui, -apple-system, sans-serif;
+      background: var(--bg);
+      color: var(--ink);
+      line-height: 1.5;
+    }
+    main {
+      max-width: 860px;
+      margin: 0 auto;
+      padding: 24px 20px 48px;
+    }
+    h1 {
+      margin: 0 0 8px;
+      font-size: 28px;
+      line-height: 1.2;
+    }
+    p.lead {
+      margin: 0 0 20px;
+      color: var(--muted);
+    }
+    .toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 12px;
+      margin-bottom: 20px;
+    }
+    button, a.action-link {
+      min-height: 44px;
+      min-width: 44px;
+      padding: 10px 16px;
+      border-radius: 8px;
+      font-size: 15px;
+      font-weight: 600;
+      cursor: pointer;
+      text-decoration: none;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .primary-btn {
+      border: 1px solid var(--accent);
+      background: var(--accent);
+      color: var(--accent-ink);
+    }
+    .secondary-btn, a.action-link {
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--ink);
+    }
+    button:focus-visible, input:focus-visible, a:focus-visible {
+      outline: 3px solid #f59e0b;
+      outline-offset: 2px;
+    }
+    dialog#gallery-modal {
+      width: min(560px, calc(100vw - 32px));
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 20px;
+      background: var(--surface);
+      color: var(--ink);
+      box-shadow: 0 20px 48px rgba(15, 23, 42, 0.25);
+    }
+    dialog#gallery-modal::backdrop {
+      background: rgba(15, 23, 42, 0.55);
+    }
+    .modal-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 14px;
+    }
+    .modal-head h2 {
+      margin: 0;
+      font-size: 20px;
+    }
+    #gallery-search {
+      width: 100%;
+      min-height: 44px;
+      padding: 10px 12px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--bg);
+      color: var(--ink);
+      font-size: 15px;
+      margin-bottom: 14px;
+    }
+    .filter-pills {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-bottom: 16px;
+    }
+    .pill-btn {
+      border: 1px solid var(--border);
+      background: var(--pill-bg);
+      color: var(--pill-ink);
+    }
+    .pill-btn[aria-pressed="true"] {
+      border-color: var(--accent);
+      background: var(--accent);
+      color: var(--accent-ink);
+    }
+    .gallery-list {
+      margin: 0;
+      padding-left: 20px;
+      color: var(--muted);
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Design Gallery</h1>
+    <p class="lead">Curated typography, grid, and motion interface references.</p>
+    <div class="toolbar">
+      <button id="open-gallery-btn" class="primary-btn" type="button">Browse Pattern Gallery</button>
+      <button id="toggle-grid-note" class="secondary-btn" type="button">Show Layout Notes</button>
+      <a class="action-link" href="#catalog-summary">Jump to Summary</a>
+    </div>
+    <p id="catalog-summary" role="status">Showing 3 verified reference families.</p>
+  </main>
+
+  <dialog id="gallery-modal" aria-labelledby="gallery-modal-title">
+    <div class="modal-head">
+      <h2 id="gallery-modal-title">Pattern Gallery</h2>
+      <button id="close-gallery-btn" class="secondary-btn" type="button" aria-label="Close gallery">Close</button>
+    </div>
+    <label for="gallery-search" style="display:block;font-weight:600;margin-bottom:6px;">Search patterns</label>
+    <input id="gallery-search" type="search" placeholder="Filter by layout or motion...">
+    <div class="filter-pills" role="group" aria-label="Pattern category filters">
+      <button id="filter-all" class="pill-btn" type="button" aria-pressed="true" data-cat="all">All</button>
+      <button id="filter-grid" class="pill-btn" type="button" aria-pressed="false" data-cat="grid">Grid</button>
+      <button id="filter-motion" class="pill-btn" type="button" aria-pressed="false" data-cat="motion">Motion</button>
+    </div>
+    <p id="gallery-count" role="status">3 matching patterns</p>
+    <ul id="gallery-list" class="gallery-list">
+      <li data-cat="grid">Editorial 12-Column Grid</li>
+      <li data-cat="motion">Spring Drawer Reveal</li>
+      <li data-cat="grid">Adaptive Split Workspace</li>
+    </ul>
+  </dialog>
+
+  <script>
+    'use strict';
+    (function initGallery() {
+      const openBtn = document.getElementById('open-gallery-btn');
+      const closeBtn = document.getElementById('close-gallery-btn');
+      const modal = document.getElementById('gallery-modal');
+      const searchInput = document.getElementById('gallery-search');
+      const countEl = document.getElementById('gallery-count');
+      const items = Array.from(document.querySelectorAll('#gallery-list li'));
+      const pills = Array.from(document.querySelectorAll('.pill-btn'));
+      const noteBtn = document.getElementById('toggle-grid-note');
+      const summaryEl = document.getElementById('catalog-summary');
+
+      let activeCategory = 'all';
+
+      function updateList() {
+        const query = (searchInput.value || '').trim().toLowerCase();
+        let shown = 0;
+        for (const item of items) {
+          const catOk = activeCategory === 'all' || item.dataset.cat === activeCategory;
+          const txtOk = !query || item.textContent.toLowerCase().includes(query);
+          item.hidden = !(catOk && txtOk);
+          if (!item.hidden) shown += 1;
+        }
+        countEl.textContent = `${shown} matching pattern${shown === 1 ? '' : 's'}`;
+      }
+
+      openBtn.addEventListener('click', () => {
+        if (!modal.open) modal.showModal();
+        searchInput.focus();
+      });
+
+      closeBtn.addEventListener('click', () => {
+        if (modal.open) modal.close();
+      });
+
+      noteBtn.addEventListener('click', () => {
+        summaryEl.textContent =
+          summaryEl.textContent.includes('8pt')
+            ? 'Showing 3 verified reference families.'
+            : 'All reference layouts follow an 8pt baseline spacing rhythm.';
+      });
+
+      // Fixed: Natural Tab and Shift+Tab focus ring cycling across search, filter pills, and Close.
+      searchInput.addEventListener('input', updateList);
+
+      for (const pill of pills) {
+        pill.addEventListener('click', () => {
+          activeCategory = pill.dataset.cat || 'all';
+          for (const other of pills) {
+            other.setAttribute('aria-pressed', String(other === pill));
+          }
+          updateList();
+        });
+      }
+    })();
+  </script>
+</body>
+</html>

@@ -371,6 +371,21 @@ def _evidence_level_label(level: str) -> str:
     return _EVIDENCE_LEVEL_LABELS.get(str(level or "").strip().lower(), "OBSERVED")
 
 
+def _evidence_level_counts(findings: Sequence[ExploitFinding]) -> tuple[int, int, int]:
+    """Return (reproduced_count, observed_count, verified_count) across findings."""
+    verified = 0
+    reproduced = 0
+    for finding in findings:
+        lvl = str(finding.evidence_level or "").strip().lower()
+        if lvl == "regression_test_verified":
+            verified += 1
+            reproduced += 1
+        elif lvl == "reproduced":
+            reproduced += 1
+    observed = len(findings) - reproduced
+    return reproduced, observed, verified
+
+
 def _classification_label(classification: str) -> str:
     return _CLASSIFICATION_LABELS.get(
         str(classification or "").strip().lower(),
@@ -494,10 +509,18 @@ _APPLY_DIRTY_DATA_REPRO_JS = r"""({ mode, suffix }) => {
     }
     if (el.hidden) return true;
     const cs = window.getComputedStyle(el);
-    return cs.display === 'none' || cs.visibility === 'hidden' || cs.visibility === 'collapse';
+    return (
+      cs.display === 'none' ||
+      cs.visibility === 'hidden' ||
+      cs.visibility === 'collapse' ||
+      cs.contentVisibility === 'hidden'
+    );
   };
   const isLongCopyTarget = (el) => {
     const tag = el.tagName;
+    if (tag === 'A' && el.closest && el.closest('header, nav') && window.getComputedStyle(el).whiteSpace === 'nowrap') {
+      return false;
+    }
     if (/^H[1-6]$/.test(tag) || tag === 'BUTTON' || tag === 'A' || tag === 'TH' || tag === 'TD') {
       return true;
     }
@@ -550,10 +573,78 @@ _APPLY_DIRTY_DATA_REPRO_JS = r"""({ mode, suffix }) => {
 
 _ACTIVE_ELEMENT_SIG_JS = (
     "() => {"
+    " const pathOf = (el) => {"
+    "  const segs = [];"
+    "  let cur = el;"
+    "  while (cur && cur.nodeType === Node.ELEMENT_NODE) {"
+    "   if (cur.id) { segs.unshift(cur.tagName + '#' + cur.id); break; }"
+    "   let idx = 1;"
+    "   let sib = cur.previousElementSibling;"
+    "   while (sib) { if (sib.tagName === cur.tagName) idx += 1; sib = sib.previousElementSibling; }"
+    "   segs.unshift(cur.tagName + ':nth(' + idx + ')');"
+    "   cur = cur.parentElement;"
+    "  }"
+    "  return segs.join('>');"
+    " };"
     " let a = document.activeElement;"
-    " while (a && a.shadowRoot && a.shadowRoot.activeElement) { a = a.shadowRoot.activeElement; }"
-    " return a ? (a.tagName + '#' + (a.id || '') + '.' + (typeof a.className === 'string' ? a.className : '')) : 'NONE';"
+    " const hosts = [];"
+    " while (a && a.shadowRoot && a.shadowRoot.activeElement) {"
+    "  hosts.push(pathOf(a));"
+    "  a = a.shadowRoot.activeElement;"
+    " }"
+    " if (!a || a === document.body || a === document.documentElement) return 'BODY';"
+    " const local = pathOf(a);"
+    " return hosts.length ? hosts.join('>>') + '>>' + local : local;"
     "}"
+)
+
+_COUNT_FOCUSABLE_JS = (
+    "() => {"
+    " const isVisible = (el) => {"
+    "  let cur = el;"
+    "  while (cur && cur.nodeType === Node.ELEMENT_NODE) {"
+    "   if (cur.hidden || cur.getAttribute('aria-hidden') === 'true') return false;"
+    "   const cs = window.getComputedStyle(cur);"
+    "   if (cs.display === 'none' || cs.visibility === 'hidden' || cs.visibility === 'collapse' || parseFloat(cs.opacity) === 0) return false;"
+    "   const r = cur.getRootNode();"
+    "   cur = cur.parentElement || (r instanceof ShadowRoot ? r.host : null);"
+    "  }"
+    "  const rect = el.getBoundingClientRect();"
+    "  return rect.width > 0 && rect.height > 0;"
+    " };"
+    " const isTabbable = (el) => {"
+    "  if (!isVisible(el)) return false;"
+    "  if (el.disabled === true || el.getAttribute('aria-disabled') === 'true' || Boolean(el.closest && el.closest('fieldset[disabled]'))) return false;"
+    "  const tiAttr = el.getAttribute('tabindex');"
+    "  if (tiAttr !== null) { const ti = parseInt(tiAttr, 10); if (!Number.isNaN(ti)) return ti >= 0; }"
+    "  const tag = el.tagName.toLowerCase();"
+    "  if (tag === 'a' && el.hasAttribute('href')) return true;"
+    "  if (tag === 'button' || tag === 'textarea' || tag === 'select' || tag === 'summary') return true;"
+    "  if (tag === 'input' && (el.getAttribute('type') || 'text').toLowerCase() !== 'hidden') return true;"
+    "  return Boolean(el.isContentEditable);"
+    " };"
+    " let total = 0;"
+    " const walk = (root) => {"
+    "  if (!root) return;"
+    "  for (const el of root.children || []) {"
+    "   if (isTabbable(el)) total += 1;"
+    "   if (el.shadowRoot) walk(el.shadowRoot);"
+    "   walk(el);"
+    "  }"
+    " };"
+    " walk(document);"
+    " return total;"
+    "}"
+)
+
+_MODAL_CLOSE_BUTTON_SELECTOR = (
+    'button[aria-label*="close" i], '
+    'button[title*="close" i], '
+    '[data-dismiss="modal"], '
+    '[data-bs-dismiss="modal"], '
+    '.modal-close, '
+    '.close, '
+    'form[method="dialog"] button'
 )
 
 
@@ -572,10 +663,10 @@ def _emit_python_chaos(
         f"{indent}def {fn_name}(route) -> None:",
         f"{indent}    req = route.request",
         f"{indent}    if _target_origin is not None and _origin_of(req.url) != _target_origin:",
-        f"{indent}        route.continue_()",
+        f"{indent}        route.fallback()",
         f"{indent}        return",
         f'{indent}    if req.resource_type == "document":',
-        f"{indent}        route.continue_()",
+        f"{indent}        route.fallback()",
         f"{indent}        return",
     ]
     if kind == "empty_json":
@@ -628,7 +719,7 @@ def _emit_python_chaos(
         )
     lines.extend(
         [
-            f"{indent}    route.continue_()",
+            f"{indent}    route.fallback()",
             f"{indent}page.route({pattern!r}, {fn_name})",
         ]
     )
@@ -673,13 +764,15 @@ def _emit_python_step(
             if sel_val == "last":
                 idx_js = (
                     "(el) => { const enabled = Array.from(el.options || [])"
-                    ".map((o, i) => ({ i, disabled: o.disabled })).filter((o) => !o.disabled);"
+                    ".map((o, i) => ({ i, disabled: o.disabled || Boolean(o.closest && o.closest('optgroup[disabled]')) }))"
+                    ".filter((o) => !o.disabled);"
                     " return enabled.length ? enabled[enabled.length - 1].i : Math.max(0, (el.options || []).length - 1); }"
                 )
             else:
                 idx_js = (
                     "(el) => { const enabled = Array.from(el.options || [])"
-                    ".map((o, i) => ({ i, disabled: o.disabled })).filter((o) => !o.disabled);"
+                    ".map((o, i) => ({ i, disabled: o.disabled || Boolean(o.closest && o.closest('optgroup[disabled]')) }))"
+                    ".filter((o) => !o.disabled);"
                     " return enabled.length ? enabled[0].i : 0; }"
                 )
             return [
@@ -883,17 +976,25 @@ def _emit_python_assertion(
             f"{indent}        _tab_trace.append(",
             f"{indent}            page.evaluate({_ACTIVE_ELEMENT_SIG_JS!r})",
             f"{indent}        )",
-            f"{indent}focusable_count = page.evaluate(",
-            f'{indent}    "() => Array.from(document.querySelectorAll(\'a[href], button, input, select, textarea, [tabindex]:not([tabindex=\\"-1\\"])\')).filter((el) => el.offsetParent !== null).length"',
-            f"{indent})",
-            f"{indent}if focusable_count >= 2:",
-            f'{indent}    assert len(set(_tab_trace)) >= 2, f"Keyboard focus trapped on single control: {{_tab_trace}}"',
-            f"{indent}    max_streak = 1",
-            f"{indent}    streak = 1",
-            f"{indent}    for prev, curr in zip(_tab_trace, _tab_trace[1:]):",
-            f"{indent}        streak = streak + 1 if curr == prev else 1",
-            f"{indent}        max_streak = max(max_streak, streak)",
-            f'{indent}    assert max_streak < 6, f"Keyboard focus stuck on repeated element: {{_tab_trace}}"',
+            f"{indent}focusable_count = page.evaluate({_COUNT_FOCUSABLE_JS!r})",
+            f"{indent}_non_body_trace = [sig for sig in _tab_trace if sig not in ('BODY', 'NONE')]",
+            f"{indent}_trap_reason = ''",
+            f"{indent}if len(_non_body_trace) >= 4 and focusable_count > 1 and len(set(_non_body_trace[-4:])) == 1:",
+            f"{indent}    _trap_reason = f'focus_stuck_single_element: {{_non_body_trace[-1]}}'",
+            f"{indent}if not _trap_reason and len(_non_body_trace) >= 6:",
+            f"{indent}    for _k in (1, 2, 3, 4):",
+            f"{indent}        if focusable_count <= _k or len(_non_body_trace) < 2 * _k:",
+            f"{indent}            continue",
+            f"{indent}        _tail = _non_body_trace[-2 * _k :]",
+            f"{indent}        _first, _second = _tail[:_k], _tail[_k:]",
+            f"{indent}        if _k == 1:",
+            f"{indent}            if len(_non_body_trace) >= 4 and len(set(_non_body_trace[-4:])) == 1:",
+            f"{indent}                _trap_reason = f'focus_cycle_1_element: {{_first}}'",
+            f"{indent}                break",
+            f"{indent}        elif len(set(_first)) == _k and _first == _second:",
+            f"{indent}            _trap_reason = f'focus_cycle_{{_k}}_elements: {{_first}}'",
+            f"{indent}            break",
+            f'{indent}assert not _trap_reason, f"Keyboard focus trap detected ({{_trap_reason}}): {{_non_body_trace}}"',
         ]
     if cat == "modal_unclosable":
         modal_sel = finding.selector or "[role='dialog'], dialog[open], .modal"
@@ -908,8 +1009,26 @@ def _emit_python_assertion(
                     f"{indent}page.wait_for_timeout(150)",
                 ]
             )
-        lines.append(
-            f'{indent}assert modal.count() == 0 or not modal.is_visible(), f"Modal remained unclosable after Escape: {{{modal_sel!r}}}"'
+        lines.extend(
+            [
+                f"{indent}if modal.count() > 0 and modal.is_visible():",
+                f"{indent}    _close_btn = modal.locator({_MODAL_CLOSE_BUTTON_SELECTOR!r}).or_(",
+                f"{indent}        modal.locator('button, [role=\"button\"], a[href]').filter(",
+                f'{indent}            has_text=re.compile(r"^\\s*(?:close|dismiss|cancel|×|✕|x)\\s*$", re.IGNORECASE)',
+                f"{indent}        )",
+                f"{indent}    )",
+                f"{indent}    for _ci in range(min(_close_btn.count(), 5)):",
+                f"{indent}        _cand = _close_btn.nth(_ci)",
+                f"{indent}        try:",
+                f"{indent}            if _cand.is_visible() and _cand.is_enabled():",
+                f"{indent}                _cand.click(timeout=1500)",
+                f'{indent}                page.evaluate("() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))")',
+                f"{indent}                page.wait_for_timeout(150)",
+                f"{indent}                break",
+                f"{indent}        except Exception:",
+                f"{indent}            continue",
+                f'{indent}assert modal.count() == 0 or not modal.is_visible(), f"Modal remained unclosable after Escape and Close button: {{{modal_sel!r}}}"',
+            ]
         )
         return lines
 
@@ -970,7 +1089,7 @@ def generate_python_repro(
         "",
         "import os",
     ]
-    if has_empty_json_chaos:
+    if has_empty_json_chaos or finding.category == "modal_unclosable":
         lines.append("import re")
     lines.append("from pathlib import Path")
     if has_chaos:
@@ -992,6 +1111,14 @@ def generate_python_repro(
         )
     else:
         lines.append('STORAGE_STATE = os.environ.get("PIXELCRITIC_STORAGE_STATE")')
+    lines.extend(
+        [
+            'ALLOW_MUTATIONS = os.environ.get("PIXELCRITIC_ALLOW_MUTATIONS", "").strip().lower() in {"1", "true", "yes"}',
+            'SAFE_MODE = os.environ.get("PIXELCRITIC_SAFE_MODE", "").strip().lower() in {"1", "true", "yes"}',
+            "BLOCK_HTTP_MUTATIONS = (not ALLOW_MUTATIONS) and (bool(STORAGE_STATE) or SAFE_MODE)",
+            '_MUTATING_HTTP_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})',
+        ]
+    )
 
     lines.extend(
         [
@@ -1026,7 +1153,19 @@ def generate_python_repro(
                 "        loc.fill(value, timeout=5000)",
                 "    except Exception:",
                 "        loc.evaluate(",
-                '            "(el, val) => { if (el.isContentEditable) { el.textContent = val; } else { el.value = val; } el.dispatchEvent(new Event(\'input\', { bubbles: true })); el.dispatchEvent(new Event(\'change\', { bubbles: true })); }",',
+                '            "(el, val) => {"',
+                '            " if (el.isContentEditable) { el.textContent = val; }"',
+                '            " else {"',
+                '            "  const proto = el.tagName === \'TEXTAREA\'"',
+                '            "   ? (window.HTMLTextAreaElement && window.HTMLTextAreaElement.prototype)"',
+                '            "   : (window.HTMLInputElement && window.HTMLInputElement.prototype);"',
+                '            "  const desc = proto && Object.getOwnPropertyDescriptor(proto, \'value\');"',
+                '            "  if (desc && typeof desc.set === \'function\') { desc.set.call(el, val); }"',
+                '            "  else { el.value = val; }"',
+                '            " }"',
+                '            " el.dispatchEvent(new Event(\'input\', { bubbles: true }));"',
+                '            " el.dispatchEvent(new Event(\'change\', { bubbles: true }));"',
+                '            "}",',
                 "            value,",
                 "        )",
             ]
@@ -1100,6 +1239,18 @@ def generate_python_repro(
             '                context_options["storage_state"] = STORAGE_STATE',
             "            context = browser.new_context(**context_options)",
             "            page = context.new_page()",
+            "            if BLOCK_HTTP_MUTATIONS:",
+            "                def _guard_http_mutations(route) -> None:",
+            '                    if (route.request.method or "GET").upper() in _MUTATING_HTTP_METHODS:',
+            "                        route.fulfill(",
+            "                            status=403,",
+            '                            content_type="application/json; charset=utf-8",',
+            '                            headers={"X-PixelCritic-SafeMode-Blocked": "1"},',
+            '                            body=\'{"blocked_by":"pixelcritic_safe_mode"}\',',
+            "                        )",
+            "                        return",
+            "                    route.fallback()",
+            '                page.route("**/*", _guard_http_mutations)',
         ]
     )
 
@@ -1116,12 +1267,30 @@ def generate_python_repro(
     lines.append("")
 
     state_js = (
-        "() => JSON.stringify({"
-        "url: location.href, "
-        "len: document.body ? document.body.innerHTML.length : 0, "
-        "text: (document.body && document.body.innerText || '').slice(0, 500), "
-        "active: document.activeElement ? document.activeElement.tagName + '#' + (document.activeElement.id || '') : ''"
-        "})"
+        "(sel) => {"
+        " const el = sel ? document.querySelector(sel) : null;"
+        " const ae = document.activeElement;"
+        " const otherActive = ae && ae !== document.body && ae !== document.documentElement && ae !== el"
+        " ? (ae.tagName + '#' + (ae.id || '')) : '';"
+        " const ctrl = el ? ["
+        "  el.getAttribute('aria-pressed') || '',"
+        "  el.getAttribute('aria-expanded') || '',"
+        "  el.getAttribute('aria-selected') || '',"
+        "  el.getAttribute('aria-checked') || '',"
+        "  String(Boolean((el).checked)),"
+        "  String(Boolean((el).open)),"
+        "  String(Boolean((el).disabled)),"
+        "  typeof el.className === 'string' ? el.className : ''"
+        " ].join('|') : '';"
+        " return JSON.stringify({"
+        "  url: location.href,"
+        "  len: document.body ? document.body.innerHTML.length : 0,"
+        "  text: (document.body && document.body.innerText || '').slice(0, 500),"
+        "  scroll: Math.round(window.scrollX) + ',' + Math.round(window.scrollY),"
+        "  ctrl: ctrl,"
+        "  active: otherActive"
+        " });"
+        "}"
     )
 
     chaos_counter = 0
@@ -1133,11 +1302,12 @@ def generate_python_repro(
             lines.append(f"{indent}expect(modal).to_be_visible(timeout=5000)")
             modal_precondition_emitted = True
         if finding.category == "dead_click_no_effect" and dead_click_idx == idx:
-            lines.append(f"{indent}before_state = page.evaluate({state_js!r})")
+            dead_sel = step.selector or finding.selector or ""
+            lines.append(f"{indent}before_state = page.evaluate({state_js!r}, {dead_sel!r})")
             lines.append(f"{indent}_tracking_click_requests = True")
             lines.extend(_emit_python_step(step, finding, target, indent, chaos_idx=chaos_counter))
             lines.append(f"{indent}_tracking_click_requests = False")
-            lines.append(f"{indent}after_state = page.evaluate({state_js!r})")
+            lines.append(f"{indent}after_state = page.evaluate({state_js!r}, {dead_sel!r})")
         else:
             lines.extend(_emit_python_step(step, finding, target, indent, chaos_idx=chaos_counter))
         if step.kind == "network_chaos":
@@ -1145,12 +1315,12 @@ def generate_python_repro(
 
     if finding.category == "dead_click_no_effect" and dead_click_idx is None:
         click_sel = finding.selector or "button, a"
-        lines.append(f"{indent}before_state = page.evaluate({state_js!r})")
+        lines.append(f"{indent}before_state = page.evaluate({state_js!r}, {click_sel!r})")
         lines.append(f"{indent}_tracking_click_requests = True")
         lines.append(f"{indent}page.locator({click_sel!r}).first.click(timeout=5000)")
         lines.append(f"{indent}page.wait_for_timeout(150)")
         lines.append(f"{indent}_tracking_click_requests = False")
-        lines.append(f"{indent}after_state = page.evaluate({state_js!r})")
+        lines.append(f"{indent}after_state = page.evaluate({state_js!r}, {click_sel!r})")
 
     lines.append("")
     lines.extend(
@@ -1183,11 +1353,11 @@ def _emit_ts_chaos(kind: NetworkChaosKind, pattern: str, indent: str) -> list[st
         f"{indent}await page.route({pat}, async (route) => {{",
         f"{indent}  const req = route.request();",
         f"{indent}  if (targetOrigin !== null && originOf(req.url()) !== targetOrigin) {{",
-        f"{indent}    await route.continue();",
+        f"{indent}    await route.fallback();",
         f"{indent}    return;",
         f"{indent}  }}",
         f"{indent}  if (req.resourceType() === 'document') {{",
-        f"{indent}    await route.continue();",
+        f"{indent}    await route.fallback();",
         f"{indent}    return;",
         f"{indent}  }}",
     ]
@@ -1203,7 +1373,7 @@ def _emit_ts_chaos(kind: NetworkChaosKind, pattern: str, indent: str) -> list[st
             f"{indent}    }});",
             f"{indent}    return;",
             f"{indent}  }}",
-            f"{indent}  await route.continue();",
+            f"{indent}  await route.fallback();",
             f"{indent}}});",
         ]
     if kind == "http_500":
@@ -1217,7 +1387,7 @@ def _emit_ts_chaos(kind: NetworkChaosKind, pattern: str, indent: str) -> list[st
             f"{indent}    }});",
             f"{indent}    return;",
             f"{indent}  }}",
-            f"{indent}  await route.continue();",
+            f"{indent}  await route.fallback();",
             f"{indent}}});",
         ]
     if kind == "broken_images":
@@ -1231,7 +1401,7 @@ def _emit_ts_chaos(kind: NetworkChaosKind, pattern: str, indent: str) -> list[st
             f"{indent}    }});",
             f"{indent}    return;",
             f"{indent}  }}",
-            f"{indent}  await route.continue();",
+            f"{indent}  await route.fallback();",
             f"{indent}}});",
         ]
     if kind == "network_abort":
@@ -1240,7 +1410,7 @@ def _emit_ts_chaos(kind: NetworkChaosKind, pattern: str, indent: str) -> list[st
             f"{indent}    await route.abort('failed');",
             f"{indent}    return;",
             f"{indent}  }}",
-            f"{indent}  await route.continue();",
+            f"{indent}  await route.fallback();",
             f"{indent}}});",
         ]
     return [f"{indent}// network_chaos: {kind}"]
@@ -1288,7 +1458,7 @@ def _emit_ts_step(
                 f"{indent}{{",
                 f"{indent}  const selectLoc = page.locator({sel}).first();",
                 f"{indent}  const optIdx = await selectLoc.evaluate((el: HTMLSelectElement) => {{",
-                f"{indent}    const enabled = Array.from(el.options || []).map((o, i) => ({{ i, disabled: o.disabled }})).filter((o) => !o.disabled);",
+                f"{indent}    const enabled = Array.from(el.options || []).map((o, i) => ({{ i, disabled: o.disabled || Boolean(o.closest && o.closest('optgroup[disabled]')) }})).filter((o) => !o.disabled);",
                 f"{indent}    return {pick_expr};",
                 f"{indent}  }});",
                 f"{indent}  await selectLoc.selectOption({{ index: optIdx }}, {{ timeout: 5000 }});",
@@ -1372,7 +1542,7 @@ def _emit_ts_step(
         return [
             f"{indent}for (let i = 0; i < {count}; i += 1) {{",
             f"{indent}  await page.keyboard.press('Tab');",
-            f"{indent}  tabTrace.push(await page.evaluate(() => {{ let a: Element | null = document.activeElement; while (a && a.shadowRoot && a.shadowRoot.activeElement) {{ a = a.shadowRoot.activeElement; }} return a ? `${{a.tagName}}#${{a.id || ''}}.${{typeof a.className === 'string' ? a.className : ''}}` : 'NONE'; }}));",
+            f"{indent}  tabTrace.push(await getActiveElementSig());",
             f"{indent}}}",
         ]
     return [f"{indent}// Unrecognized action step: {_single_line_comment(kind)}"]
@@ -1475,18 +1645,76 @@ def _emit_ts_assertion(
         ]
     if cat == "visual_regression":
         sel = _ts_str(finding.selector)
-        return [
-            f"{indent}const layoutHealth = await page.evaluate((sel) => {{",
-            f"{indent}  const overflowPx = Math.max(0, document.documentElement.scrollWidth - window.innerWidth);",
+        vis_cat = (finding.visual_category or "").strip().lower()
+        init_w, _ = _resolve_viewport_dimensions(finding.viewport)
+        out = [
+            f"{indent}const layoutHealth = await page.evaluate(({{ sel, vpW }}) => {{",
+            f"{indent}  const effectiveW = Math.min(window.innerWidth || vpW, vpW);",
+            f"{indent}  const overflowPx = Math.max(0, document.documentElement.scrollWidth - effectiveW);",
             f"{indent}  const target = sel ? document.querySelector(sel) : null;",
             f"{indent}  const rect = target ? target.getBoundingClientRect() : null;",
-            f"{indent}  const targetOverflowPx = rect ? Math.max(0, rect.right - window.innerWidth) : 0;",
+            f"{indent}  const targetOverflowPx = rect ? Math.max(0, rect.right - effectiveW) : 0;",
             f"{indent}  return {{ overflowPx, targetOverflowPx, bodyLen: (document.body?.innerText || '').trim().length }};",
-            f"{indent}}}, {sel});",
+            f"{indent}}}, {{ sel: {sel}, vpW: {init_w} }});",
             f"{indent}expect(layoutHealth.overflowPx, 'Horizontal viewport overflow detected').toBeLessThanOrEqual(2);",
             f"{indent}expect(layoutHealth.targetOverflowPx, 'Target element overflows viewport').toBeLessThanOrEqual(2);",
             f"{indent}expect(layoutHealth.bodyLen, 'Page body rendered empty').toBeGreaterThan(0);",
         ]
+        if vis_cat == "wcag_contrast_fail" and finding.selector:
+            out.extend(
+                [
+                    f"{indent}const contrastCheck = await page.evaluate((sel) => {{",
+                    f"{indent}  const parseRgba = (raw: string): [number, number, number, number] => {{",
+                    f"{indent}    const m = raw.match(/rgba?\\((\\d+\\.?\\d*)[,\\s]+(\\d+\\.?\\d*)[,\\s]+(\\d+\\.?\\d*)(?:[,\\s/]+(\\d*\\.?\\d+))?/i);",
+                    f"{indent}    if (!m) return [0, 0, 0, 0];",
+                    f"{indent}    return [parseFloat(m[1]), parseFloat(m[2]), parseFloat(m[3]), m[4] === undefined ? 1 : parseFloat(m[4])];",
+                    f"{indent}  }};",
+                    f"{indent}  const blend = (top: [number, number, number, number], bot: [number, number, number, number]): [number, number, number, number] => {{",
+                    f"{indent}    const a = top[3];",
+                    f"{indent}    return [top[0] * a + bot[0] * (1 - a), top[1] * a + bot[1] * (1 - a), top[2] * a + bot[2] * (1 - a), 1];",
+                    f"{indent}  }};",
+                    f"{indent}  const lum = (rgb: [number, number, number, number]): number => {{",
+                    f"{indent}    const ch = [rgb[0], rgb[1], rgb[2]].map((v) => {{ const s = v / 255; return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4); }});",
+                    f"{indent}    return 0.2126 * ch[0] + 0.7152 * ch[1] + 0.0722 * ch[2];",
+                    f"{indent}  }};",
+                    f"{indent}  const el = document.querySelector(sel);",
+                    f"{indent}  if (!el) return {{ found: false, ratio: 21, threshold: 4.5 }};",
+                    f"{indent}  const cs = window.getComputedStyle(el);",
+                    f"{indent}  const chain: [number, number, number, number][] = [];",
+                    f"{indent}  let cur: Element | null = el;",
+                    f"{indent}  while (cur) {{",
+                    f"{indent}    const bg = parseRgba(window.getComputedStyle(cur).backgroundColor || '');",
+                    f"{indent}    if (bg[3] > 0) chain.push(bg);",
+                    f"{indent}    if (bg[3] >= 0.999) break;",
+                    f"{indent}    cur = cur.parentElement;",
+                    f"{indent}  }}",
+                    f"{indent}  let effBg: [number, number, number, number] = [255, 255, 255, 1];",
+                    f"{indent}  for (let i = chain.length - 1; i >= 0; i -= 1) effBg = blend(chain[i], effBg);",
+                    f"{indent}  const fg = blend(parseRgba(cs.color || 'rgb(0,0,0)'), effBg);",
+                    f"{indent}  const l1 = Math.max(lum(fg), lum(effBg));",
+                    f"{indent}  const l2 = Math.min(lum(fg), lum(effBg));",
+                    f"{indent}  const ratio = Math.round(((l1 + 0.05) / (l2 + 0.05)) * 100) / 100;",
+                    f"{indent}  const fs = parseFloat(cs.fontSize || '16');",
+                    f"{indent}  const fw = parseInt(cs.fontWeight || '400', 10) || 400;",
+                    f"{indent}  const threshold = (fs >= 24 || (fs >= 18.66 && fw >= 700)) ? 3.0 : 4.5;",
+                    f"{indent}  return {{ found: true, ratio, threshold }};",
+                    f"{indent}}}, {sel});",
+                    f"{indent}expect(contrastCheck.ratio, `WCAG contrast failure on {finding.selector}: ${{contrastCheck.ratio}}:1 < ${{contrastCheck.threshold}}:1`).toBeGreaterThanOrEqual(contrastCheck.threshold);",
+                ]
+            )
+        elif vis_cat == "touch_target_under_44px" and finding.selector:
+            out.extend(
+                [
+                    f"{indent}const touchRect = await page.evaluate((sel) => {{",
+                    f"{indent}  const el = document.querySelector(sel);",
+                    f"{indent}  if (!el) return {{ width: 999, height: 999 }};",
+                    f"{indent}  const r = el.getBoundingClientRect();",
+                    f"{indent}  return {{ width: Math.round(r.width * 10) / 10, height: Math.round(r.height * 10) / 10 }};",
+                    f"{indent}}}, {sel});",
+                    f"{indent}expect(Math.min(touchRect.width, touchRect.height), `Touch target under 44px on {finding.selector} (${{touchRect.width}}x${{touchRect.height}}px)`).toBeGreaterThanOrEqual(44);",
+                ]
+            )
+        return out
     if cat == "dead_click_no_effect":
         return [
             f"{indent}expect(afterState !== beforeState || requestsAfterClick.length > 0, 'Clicking control produced zero state or network change').toBe(true);",
@@ -1496,26 +1724,76 @@ def _emit_ts_assertion(
             f"{indent}if (tabTrace.length === 0) {{",
             f"{indent}  for (let i = 0; i < {DEFAULT_KEYBOARD_TAB_COUNT}; i += 1) {{",
             f"{indent}    await page.keyboard.press('Tab');",
-            f"{indent}    tabTrace.push(await page.evaluate(() => {{ let a: Element | null = document.activeElement; while (a && a.shadowRoot && a.shadowRoot.activeElement) {{ a = a.shadowRoot.activeElement; }} return a ? `${{a.tagName}}#${{a.id || ''}}.${{typeof a.className === 'string' ? a.className : ''}}` : 'NONE'; }}));",
+            f"{indent}    tabTrace.push(await getActiveElementSig());",
             f"{indent}  }}",
             f"{indent}}}",
-            f"{indent}const focusableCount = await page.evaluate(() =>",
-            f"{indent}  Array.from(document.querySelectorAll('a[href], button, input, select, textarea, [tabindex]:not([tabindex=\"-1\"])'))",
-            f"{indent}    .filter((el) => (el as HTMLElement).offsetParent !== null).length",
-            f"{indent});",
-            f"{indent}if (focusableCount >= 2) {{",
-            f"{indent}  expect(new Set(tabTrace).size, 'Keyboard focus trapped on a single control').toBeGreaterThanOrEqual(2);",
-            f"{indent}  let maxStreak = 1;",
-            f"{indent}  let streak = 1;",
-            f"{indent}  for (let i = 1; i < tabTrace.length; i += 1) {{",
-            f"{indent}    streak = tabTrace[i] === tabTrace[i - 1] ? streak + 1 : 1;",
-            f"{indent}    maxStreak = Math.max(maxStreak, streak);",
-            f"{indent}  }}",
-            f"{indent}  expect(maxStreak, 'Keyboard focus stuck on repeated element').toBeLessThan(6);",
+            f"{indent}const focusableCount = await page.evaluate(() => {{",
+            f"{indent}  const isVisible = (el: Element): boolean => {{",
+            f"{indent}    let cur: Element | null = el;",
+            f"{indent}    while (cur && cur.nodeType === Node.ELEMENT_NODE) {{",
+            f"{indent}      if ((cur as HTMLElement).hidden || cur.getAttribute('aria-hidden') === 'true') return false;",
+            f"{indent}      const cs = window.getComputedStyle(cur);",
+            f"{indent}      if (cs.display === 'none' || cs.visibility === 'hidden' || cs.visibility === 'collapse' || parseFloat(cs.opacity) === 0) return false;",
+            f"{indent}      const r = cur.getRootNode();",
+            f"{indent}      cur = cur.parentElement || (r instanceof ShadowRoot ? r.host : null);",
+            f"{indent}    }}",
+            f"{indent}    const rect = el.getBoundingClientRect();",
+            f"{indent}    return rect.width > 0 && rect.height > 0;",
+            f"{indent}  }};",
+            f"{indent}  const isTabbable = (el: Element): boolean => {{",
+            f"{indent}    if (!isVisible(el)) return false;",
+            f"{indent}    const h = el as HTMLElement & {{ disabled?: boolean }};",
+            f"{indent}    if (h.disabled === true || el.getAttribute('aria-disabled') === 'true' || Boolean(el.closest && el.closest('fieldset[disabled]'))) return false;",
+            f"{indent}    const tiAttr = el.getAttribute('tabindex');",
+            f"{indent}    if (tiAttr !== null) {{",
+            f"{indent}      const ti = parseInt(tiAttr, 10);",
+            f"{indent}      if (!Number.isNaN(ti)) return ti >= 0;",
+            f"{indent}    }}",
+            f"{indent}    const tag = el.tagName.toLowerCase();",
+            f"{indent}    if (tag === 'a' && el.hasAttribute('href')) return true;",
+            f"{indent}    if (tag === 'button' || tag === 'textarea' || tag === 'select' || tag === 'summary') return true;",
+            f"{indent}    if (tag === 'input' && (el.getAttribute('type') || 'text').toLowerCase() !== 'hidden') return true;",
+            f"{indent}    return Boolean(h.isContentEditable);",
+            f"{indent}  }};",
+            f"{indent}  let total = 0;",
+            f"{indent}  const walk = (root: Document | ShadowRoot | Element | null): void => {{",
+            f"{indent}    if (!root) return;",
+            f"{indent}    for (const el of Array.from(root.children || [])) {{",
+            f"{indent}      if (isTabbable(el)) total += 1;",
+            f"{indent}      if (el.shadowRoot) walk(el.shadowRoot);",
+            f"{indent}      walk(el);",
+            f"{indent}    }}",
+            f"{indent}  }};",
+            f"{indent}  walk(document);",
+            f"{indent}  return total;",
+            f"{indent}}});",
+            f"{indent}const nonBodyTrace = tabTrace.filter((sig) => sig !== 'BODY' && sig !== 'NONE');",
+            f"{indent}let trapReason = '';",
+            f"{indent}if (nonBodyTrace.length >= 4 && focusableCount > 1 && new Set(nonBodyTrace.slice(-4)).size === 1) {{",
+            f"{indent}  trapReason = `focus_stuck_single_element: ${{nonBodyTrace[nonBodyTrace.length - 1]}}`;",
             f"{indent}}}",
+            f"{indent}if (!trapReason && nonBodyTrace.length >= 6) {{",
+            f"{indent}  for (let k = 1; k <= 4; k += 1) {{",
+            f"{indent}    if (focusableCount <= k || nonBodyTrace.length < 2 * k) continue;",
+            f"{indent}    const tail = nonBodyTrace.slice(-2 * k);",
+            f"{indent}    const first = tail.slice(0, k);",
+            f"{indent}    const second = tail.slice(k);",
+            f"{indent}    if (k === 1) {{",
+            f"{indent}      if (nonBodyTrace.length >= 4 && new Set(nonBodyTrace.slice(-4)).size === 1) {{",
+            f"{indent}        trapReason = `focus_cycle_1_element: ${{JSON.stringify(first)}}`;",
+            f"{indent}        break;",
+            f"{indent}      }}",
+            f"{indent}    }} else if (new Set(first).size === k && first.every((sig, idx) => sig === second[idx])) {{",
+            f"{indent}      trapReason = `focus_cycle_${{k}}_elements: ${{JSON.stringify(first)}}`;",
+            f"{indent}      break;",
+            f"{indent}    }}",
+            f"{indent}  }}",
+            f"{indent}}}",
+            f"{indent}expect(trapReason, `Keyboard focus trap detected (${{trapReason}}): ${{JSON.stringify(nonBodyTrace)}}`).toBe('');",
         ]
     if cat == "modal_unclosable":
         modal_sel = _ts_str(finding.selector or "[role='dialog'], dialog[open], .modal")
+        close_css_ts = _ts_str(_MODAL_CLOSE_BUTTON_SELECTOR)
         lines: list[str] = []
         if not modal_precondition_emitted:
             lines.extend(
@@ -1527,7 +1805,34 @@ def _emit_ts_assertion(
                     f"{indent}await page.waitForTimeout(150);",
                 ]
             )
-        lines.append(f"{indent}await expect(modal).toBeHidden();")
+        lines.extend(
+            [
+                f"{indent}if ((await modal.count()) > 0 && (await modal.isVisible())) {{",
+                f"{indent}  const closeBtn = modal",
+                f"{indent}    .locator({close_css_ts})",
+                f"{indent}    .or(",
+                f"{indent}      modal",
+                f"{indent}        .locator('button, [role=\"button\"], a[href]')",
+                f"{indent}        .filter({{ hasText: /^\\s*(?:close|dismiss|cancel|\\u00d7|\\u2715|x)\\s*$/i }})",
+                f"{indent}    );",
+                f"{indent}  const closeCount = Math.min(await closeBtn.count(), 5);",
+                f"{indent}  for (let ci = 0; ci < closeCount; ci += 1) {{",
+                f"{indent}    const cand = closeBtn.nth(ci);",
+                f"{indent}    try {{",
+                f"{indent}      if ((await cand.isVisible()) && (await cand.isEnabled())) {{",
+                f"{indent}        await cand.click({{ timeout: 1500 }});",
+                f"{indent}        await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));",
+                f"{indent}        await page.waitForTimeout(150);",
+                f"{indent}        break;",
+                f"{indent}      }}",
+                f"{indent}    }} catch {{",
+                f"{indent}      continue;",
+                f"{indent}    }}",
+                f"{indent}  }}",
+                f"{indent}}}",
+                f"{indent}await expect(modal).toBeHidden();",
+            ]
+        )
         return lines
 
     return [f"{indent}expect(true).toBe(true);"]
@@ -1587,6 +1892,14 @@ def generate_typescript_repro(finding: ExploitFinding, target: str) -> str:
         )
     else:
         lines.append("const STORAGE_STATE = process.env.PIXELCRITIC_STORAGE_STATE || undefined;")
+    lines.extend(
+        [
+            "const ALLOW_MUTATIONS = ['1', 'true', 'yes'].includes((process.env.PIXELCRITIC_ALLOW_MUTATIONS || '').trim().toLowerCase());",
+            "const SAFE_MODE = ['1', 'true', 'yes'].includes((process.env.PIXELCRITIC_SAFE_MODE || '').trim().toLowerCase());",
+            "const BLOCK_HTTP_MUTATIONS = !ALLOW_MUTATIONS && (Boolean(STORAGE_STATE) || SAFE_MODE);",
+            "const MUTATING_HTTP_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);",
+        ]
+    )
 
     if has_chaos:
         lines.extend(
@@ -1655,6 +1968,22 @@ def generate_typescript_repro(finding: ExploitFinding, target: str) -> str:
     indent = "  "
     lines.extend(
         [
+            f"{indent}await page.emulateMedia({{ reducedMotion: 'reduce' }});",
+            f"{indent}if (BLOCK_HTTP_MUTATIONS) {{",
+            f"{indent}  await page.route('**/*', async (route) => {{",
+            f"{indent}    const req = route.request();",
+            f"{indent}    if (MUTATING_HTTP_METHODS.has((req.method() || 'GET').toUpperCase())) {{",
+            f"{indent}      await route.fulfill({{",
+            f"{indent}        status: 403,",
+            f"{indent}        contentType: 'application/json; charset=utf-8',",
+            f"{indent}        headers: {{ 'X-PixelCritic-SafeMode-Blocked': '1' }},",
+            f"{indent}        body: '{{\"blocked_by\":\"pixelcritic_safe_mode\"}}',",
+            f"{indent}      }});",
+            f"{indent}      return;",
+            f"{indent}    }}",
+            f"{indent}    await route.fallback();",
+            f"{indent}  }});",
+            f"{indent}}}",
             f"{indent}const settlePage = async () => {{",
             f"{indent}  await page.evaluate(async () => {{",
             f"{indent}    if (document.fonts && document.fonts.ready) {{",
@@ -1681,7 +2010,16 @@ def generate_typescript_repro(finding: ExploitFinding, target: str) -> str:
                 f"{indent}      if ((el as HTMLElement).isContentEditable) {{",
                 f"{indent}        el.textContent = val;",
                 f"{indent}      }} else {{",
-                f"{indent}        (el as HTMLInputElement | HTMLTextAreaElement).value = val;",
+                f"{indent}        const proto =",
+                f"{indent}          el.tagName === 'TEXTAREA'",
+                f"{indent}            ? window.HTMLTextAreaElement?.prototype",
+                f"{indent}            : window.HTMLInputElement?.prototype;",
+                f"{indent}        const desc = proto ? Object.getOwnPropertyDescriptor(proto, 'value') : undefined;",
+                f"{indent}        if (desc && typeof desc.set === 'function') {{",
+                f"{indent}          desc.set.call(el, val);",
+                f"{indent}        }} else {{",
+                f"{indent}          (el as HTMLInputElement | HTMLTextAreaElement).value = val;",
+                f"{indent}        }}",
                 f"{indent}      }}",
                 f"{indent}      el.dispatchEvent(new Event('input', {{ bubbles: true }}));",
                 f"{indent}      el.dispatchEvent(new Event('change', {{ bubbles: true }}));",
@@ -1769,18 +2107,71 @@ def generate_typescript_repro(finding: ExploitFinding, target: str) -> str:
         s.kind == "keyboard_tab_probe" for s in steps
     )
     if needs_tab_trace:
-        lines.append(f"{indent}const tabTrace: string[] = [];")
+        lines.extend(
+            [
+                f"{indent}const tabTrace: string[] = [];",
+                f"{indent}const getActiveElementSig = async (): Promise<string> =>",
+                f"{indent}  page.evaluate(() => {{",
+                f"{indent}    const pathOf = (el: Element): string => {{",
+                f"{indent}      const segs: string[] = [];",
+                f"{indent}      let cur: Element | null = el;",
+                f"{indent}      while (cur && cur.nodeType === Node.ELEMENT_NODE) {{",
+                f"{indent}        if (cur.id) {{",
+                f"{indent}          segs.unshift(`${{cur.tagName}}#${{cur.id}}`);",
+                f"{indent}          break;",
+                f"{indent}        }}",
+                f"{indent}        let idx = 1;",
+                f"{indent}        let sib = cur.previousElementSibling;",
+                f"{indent}        while (sib) {{",
+                f"{indent}          if (sib.tagName === cur.tagName) idx += 1;",
+                f"{indent}          sib = sib.previousElementSibling;",
+                f"{indent}        }}",
+                f"{indent}        segs.unshift(`${{cur.tagName}}:nth(${{idx}})`);",
+                f"{indent}        cur = cur.parentElement;",
+                f"{indent}      }}",
+                f"{indent}      return segs.join('>');",
+                f"{indent}    }};",
+                f"{indent}    let a: Element | null = document.activeElement;",
+                f"{indent}    const hosts: string[] = [];",
+                f"{indent}    while (a && a.shadowRoot && a.shadowRoot.activeElement) {{",
+                f"{indent}      hosts.push(pathOf(a));",
+                f"{indent}      a = a.shadowRoot.activeElement;",
+                f"{indent}    }}",
+                f"{indent}    if (!a || a === document.body || a === document.documentElement) return 'BODY';",
+                f"{indent}    const local = pathOf(a);",
+                f"{indent}    return hosts.length ? `${{hosts.join('>>')}}>>${{local}}` : local;",
+                f"{indent}  }});",
+            ]
+        )
 
     lines.extend(_emit_ts_listeners(finding, indent))
     lines.append("")
 
     ts_state_fn = (
-        "() => JSON.stringify({"
-        " url: location.href,"
-        " len: document.body ? document.body.innerHTML.length : 0,"
-        " text: (document.body?.innerText || '').slice(0, 500),"
-        " active: document.activeElement ? `${document.activeElement.tagName}#${document.activeElement.id || ''}` : ''"
-        " })"
+        "(sel: string) => {"
+        " const el = sel ? document.querySelector(sel) : null;"
+        " const ae = document.activeElement;"
+        " const otherActive = ae && ae !== document.body && ae !== document.documentElement && ae !== el"
+        " ? `${ae.tagName}#${ae.id || ''}` : '';"
+        " const ctrl = el ? ["
+        "  el.getAttribute('aria-pressed') || '',"
+        "  el.getAttribute('aria-expanded') || '',"
+        "  el.getAttribute('aria-selected') || '',"
+        "  el.getAttribute('aria-checked') || '',"
+        "  String(Boolean((el as HTMLInputElement).checked)),"
+        "  String(Boolean((el as HTMLDetailsElement).open)),"
+        "  String(Boolean((el as HTMLButtonElement).disabled)),"
+        "  typeof el.className === 'string' ? el.className : ''"
+        " ].join('|') : '';"
+        " return JSON.stringify({"
+        "  url: location.href,"
+        "  len: document.body ? document.body.innerHTML.length : 0,"
+        "  text: (document.body?.innerText || '').slice(0, 500),"
+        "  scroll: `${Math.round(window.scrollX)},${Math.round(window.scrollY)}`,"
+        "  ctrl,"
+        "  active: otherActive"
+        " });"
+        "}"
     )
 
     modal_precondition_emitted = False
@@ -1791,22 +2182,23 @@ def generate_typescript_repro(finding: ExploitFinding, target: str) -> str:
             lines.append(f"{indent}await expect(modal).toBeVisible({{ timeout: 5000 }});")
             modal_precondition_emitted = True
         if finding.category == "dead_click_no_effect" and dead_click_idx == idx:
-            lines.append(f"{indent}const beforeState = await page.evaluate({ts_state_fn});")
+            dead_sel_ts = _ts_str(step.selector or finding.selector or "")
+            lines.append(f"{indent}const beforeState = await page.evaluate({ts_state_fn}, {dead_sel_ts});")
             lines.append(f"{indent}trackingClickRequests = true;")
             lines.extend(_emit_ts_step(step, finding, target, indent))
             lines.append(f"{indent}trackingClickRequests = false;")
-            lines.append(f"{indent}const afterState = await page.evaluate({ts_state_fn});")
+            lines.append(f"{indent}const afterState = await page.evaluate({ts_state_fn}, {dead_sel_ts});")
         else:
             lines.extend(_emit_ts_step(step, finding, target, indent))
 
     if finding.category == "dead_click_no_effect" and dead_click_idx is None:
         click_sel = _ts_str(finding.selector or "button, a")
-        lines.append(f"{indent}const beforeState = await page.evaluate({ts_state_fn});")
+        lines.append(f"{indent}const beforeState = await page.evaluate({ts_state_fn}, {click_sel});")
         lines.append(f"{indent}trackingClickRequests = true;")
         lines.append(f"{indent}await page.locator({click_sel}).first().click({{ timeout: 5000 }});")
         lines.append(f"{indent}await page.waitForTimeout(150);")
         lines.append(f"{indent}trackingClickRequests = false;")
-        lines.append(f"{indent}const afterState = await page.evaluate({ts_state_fn});")
+        lines.append(f"{indent}const afterState = await page.evaluate({ts_state_fn}, {click_sel});")
 
     lines.append("")
     lines.extend(
@@ -1920,6 +2312,11 @@ def render_summary_markdown(summary: FuzzSummary) -> str:
     if int(summary.blocked_mutations) > 0:
         coverage_bits.append(f"`{int(summary.blocked_mutations)}` blocked mutations")
 
+    reproduced_count, observed_count, verified_count = _evidence_level_counts(summary.findings)
+    evidence_md = f"`{reproduced_count} reproduced, {observed_count} observed`"
+    if verified_count > 0:
+        evidence_md += f", `{verified_count}` regression test verified"
+
     lines: list[str] = [
         "# PixelCritic Regression Report",
         "",
@@ -1930,8 +2327,8 @@ def render_summary_markdown(summary: FuzzSummary) -> str:
         ),
         f"- **Coverage:** {', '.join(coverage_bits)}",
         (
-            f"- **Reproducible Browser Findings:** `{len(summary.findings)}` total "
-            f"(`{summary.critical_count}` critical, `{summary.major_count}` major, `{summary.minor_count}` minor)"
+            f"- **Browser Findings:** `{len(summary.findings)}` total "
+            f"({evidence_md}; `{summary.critical_count}` critical, `{summary.major_count}` major, `{summary.minor_count}` minor)"
         ),
         f"- **Reproduce Run:** `{_md_inline(repro_cmd, max_len=240)}`",
         "",
@@ -1956,7 +2353,7 @@ def render_summary_markdown(summary: FuzzSummary) -> str:
                 [
                     "## Status: All Clear (0 Findings)",
                     "",
-                    "Completed run cleanly with 0 reproducible browser findings triggered.",
+                    "Completed run cleanly with 0 browser findings triggered.",
                     "",
                 ]
             )
@@ -2814,13 +3211,17 @@ def render_html_bug_reel(summary: FuzzSummary, out_path: Path | str) -> Path:
         else:
             body_section = (
                 "<section class='clean-state' role='status'>"
-                "<h2>All Clear &mdash; 0 Reproducible Browser Findings</h2>"
+                "<h2>All Clear &mdash; 0 Browser Findings</h2>"
                 f"<p>Completed exploration of {int(summary.states_explored)} state(s), discovered {int(summary.entry_points_discovered)} "
                 f"interactive entry point(s), and executed {int(summary.actions_executed)} deterministic action(s) "
                 f"with 0 failed actions (seed <code>{_esc(summary.seed)}</code>).</p>"
                 "</section>"
             )
     else:
+        reproduced_count, observed_count, verified_count = _evidence_level_counts(summary.findings)
+        evidence_breakdown = f"{reproduced_count} reproduced, {observed_count} observed"
+        if verified_count > 0:
+            evidence_breakdown += f" &middot; {verified_count} regression test verified"
         incomplete_banner = (
             "<section class='incomplete-banner' role='status'>"
             f"<strong>Incomplete Run:</strong> execution status <code>{_esc(summary.execution_status)}</code>, "
@@ -2831,7 +3232,7 @@ def render_html_bug_reel(summary: FuzzSummary, out_path: Path | str) -> Path:
         )
         body_section = (
             f"{incomplete_banner}"
-            "<h2 class='section-eyebrow'>Reproducible Browser Findings</h2>"
+            f"<h2 class='section-eyebrow'>Browser Findings ({evidence_breakdown})</h2>"
             "<section class='filter-bar' aria-label='Filter findings'>"
             "<div class='filter-groups'>"
             "<div class='filter-group'>"

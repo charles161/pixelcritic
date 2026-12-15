@@ -1,0 +1,366 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Modern Clean Portal - Layout Reference</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #ffffff;
+      --surface: #f8fafc;
+      --border: #cbd5e1;
+      --ink: #0f172a;
+      --muted: #334155;
+      --link: #1d4ed8;
+      --accent: #1d4ed8;
+      --accent-ink: #ffffff;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0b1120;
+        --surface: #111827;
+        --border: #334155;
+        --ink: #f8fafc;
+        --muted: #cbd5e1;
+        --link: #93c5fd;
+        --accent: #2563eb;
+        --accent-ink: #ffffff;
+      }
+    }
+    * { box-sizing: border-box; }
+    html {
+      scroll-padding-top: 84px;
+    }
+    [id] {
+      scroll-margin-top: 84px;
+    }
+    body {
+      margin: 0;
+      font-family: system-ui, -apple-system, sans-serif;
+      color: var(--ink);
+      background: var(--bg);
+      line-height: 1.5;
+    }
+    header.topbar {
+      position: sticky;
+      top: 0;
+      z-index: 50;
+      min-height: 64px;
+      background: var(--bg);
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 12px;
+      padding: 8px 20px;
+    }
+    header.topbar .brand-link {
+      font-weight: 700;
+      color: var(--ink);
+      text-decoration: none;
+      display: inline-flex;
+      align-items: center;
+      min-height: 44px;
+      padding: 0 6px;
+    }
+    header.topbar nav {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      position: relative;
+    }
+    header.topbar nav > a {
+      display: inline-flex;
+      align-items: center;
+      min-height: 44px;
+      padding: 0 10px;
+      color: var(--ink);
+      text-decoration: none;
+      font-weight: 600;
+    }
+    details.dropdown {
+      position: relative;
+    }
+    details.dropdown > summary {
+      display: inline-flex;
+      align-items: center;
+      min-height: 44px;
+      min-width: 44px;
+      padding: 0 12px;
+      cursor: pointer;
+      font-weight: 600;
+      color: var(--ink);
+    }
+    details.dropdown > ul {
+      position: absolute;
+      top: 100%;
+      right: 0;
+      z-index: 99;
+      margin: 4px 0 0;
+      padding: 8px;
+      list-style: none;
+      width: 148px;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      box-shadow: 0 8px 22px rgba(15, 23, 42, 0.16);
+    }
+    details.dropdown > ul li a {
+      display: flex;
+      align-items: center;
+      min-height: 44px;
+      padding: 6px 10px;
+      color: var(--ink);
+      text-decoration: none;
+      border-radius: 6px;
+    }
+    .sr-only {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      padding: 0;
+      margin: -1px;
+      overflow: hidden;
+      clip: rect(0, 0, 0, 0);
+      white-space: nowrap;
+      border: 0;
+    }
+    main {
+      max-width: 960px;
+      margin: 0 auto;
+      padding: 24px 20px 760px;
+    }
+    .sec-head {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 24px;
+      align-items: end;
+      margin-bottom: 24px;
+    }
+    .sec-head h1 {
+      margin: 0;
+      font-size: 30px;
+      line-height: 1.15;
+      overflow-wrap: anywhere;
+    }
+    .sec-head p {
+      margin: 0;
+      font-size: 16px;
+      color: var(--muted);
+      overflow-wrap: anywhere;
+    }
+    .cards {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 20px;
+      margin-bottom: 24px;
+    }
+    .card {
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 18px;
+      background: var(--surface);
+      min-width: 0;
+    }
+    .card h2 {
+      margin: 0 0 8px;
+      font-size: 18px;
+    }
+    .card p {
+      margin: 0;
+      color: var(--muted);
+    }
+    .card details summary {
+      display: inline-flex;
+      align-items: center;
+      min-height: 44px;
+      padding: 6px 0;
+      cursor: pointer;
+      font-weight: 600;
+      color: var(--ink);
+    }
+    .details-body {
+      margin-top: 10px;
+      min-height: 220px;
+      color: var(--muted);
+    }
+    .inline-wrap {
+      max-width: 220px;
+      line-height: 1.6;
+      margin: 0 0 24px;
+    }
+    .inline-wrap a {
+      display: inline;
+      color: var(--link);
+      overflow-wrap: anywhere;
+    }
+    .segmented-block {
+      margin-bottom: 24px;
+    }
+    .segmented-control {
+      display: inline-flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      padding: 6px;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      background: var(--surface);
+    }
+    .seg-btn {
+      min-height: 44px;
+      min-width: 44px;
+      padding: 10px 16px;
+      border-radius: 8px;
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--ink);
+      font-size: 15px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .seg-btn[aria-pressed="true"] {
+      background: var(--accent);
+      color: var(--accent-ink);
+      border-color: var(--accent);
+    }
+    a:focus-visible, button:focus-visible, summary:focus-visible {
+      outline: 3px solid #f59e0b;
+      outline-offset: 2px;
+    }
+    .status-line {
+      margin: 12px 0 0;
+      font-size: 14px;
+      color: var(--muted);
+    }
+    .anchor-section {
+      margin-top: 48px;
+      padding-top: 20px;
+      border-top: 1px solid var(--border);
+    }
+    @media (max-width: 768px) {
+      main {
+        padding: 16px 16px 760px;
+      }
+      .sec-head, .cards {
+        grid-template-columns: 1fr;
+        gap: 12px;
+        margin-bottom: 14px;
+      }
+      .sec-head h1 {
+        font-size: 24px;
+      }
+      .card {
+        padding: 12px 14px;
+      }
+      .inline-wrap, .segmented-block {
+        margin-bottom: 14px;
+      }
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <a class="brand-link" href="#top">CleanPortal</a>
+    <nav aria-label="Primary navigation">
+      <a href="#demo-section">Docs</a>
+      <details class="dropdown" open>
+        <summary>Theme</summary>
+        <ul>
+          <li><a href="#theme-auto" data-theme-choice="Auto">Auto</a></li>
+          <li><a href="#theme-light" data-theme-choice="Light">Light</a></li>
+          <li><a href="#theme-dark" data-theme-choice="Dark">Dark</a></li>
+        </ul>
+      </details>
+    </nav>
+  </header>
+
+  <main id="top">
+    <span class="sr-only">Skip directly to primary layout overview and interactive controls</span>
+
+    <div class="sec-head">
+      <h1>Architectural Overview<br>Responsive Reference</h1>
+      <p>Bottom-aligned editorial summary beside a two-line title.</p>
+    </div>
+
+    <div class="cards">
+      <article class="card">
+        <h2>Disclosure Panel</h2>
+        <details id="spec-details">
+          <summary>Technical details</summary>
+          <div class="details-body">
+            <p>Hidden disclosure details remain collapsed until opened, and expand cleanly in normal document flow without colliding with adjacent cards.</p>
+          </div>
+        </details>
+      </article>
+      <article class="card">
+        <h2>Stable Neighbor</h2>
+        <p>Clean neighboring card with balanced spacing and zero visual overlap across viewports.</p>
+      </article>
+    </div>
+
+    <p class="inline-wrap">
+      <a href="#demo-section">Interactive Demo (Extended Reference Label)</a>,
+      <a href="#spec-section">Specification Guide (Extended Reference Label)</a>
+    </p>
+
+    <section class="segmented-block" aria-label="Layout density selector">
+      <div class="segmented-control" role="group" aria-label="Layout density">
+        <button id="seg-compact" class="seg-btn" type="button" aria-pressed="true" data-density="Compact">Compact</button>
+        <button id="seg-comfortable" class="seg-btn" type="button" aria-pressed="false" data-density="Comfortable">Comfortable</button>
+        <button id="seg-spacious" class="seg-btn" type="button" aria-pressed="false" data-density="Spacious">Spacious</button>
+      </div>
+      <p id="density-status" class="status-line" role="status">Active density: Compact | Theme: Auto</p>
+    </section>
+
+    <section id="demo-section" class="anchor-section">
+      <h2>Interactive Reference</h2>
+      <p>Normal-flow documentation content that scrolls cleanly beneath the sticky topbar.</p>
+    </section>
+
+    <section id="spec-section" class="anchor-section">
+      <h2>Specification Notes</h2>
+      <p>All controls satisfy responsive spacing, contrast, and keyboard navigation guarantees.</p>
+    </section>
+  </main>
+
+  <script>
+    'use strict';
+    (function initCleanPortal() {
+      const segButtons = Array.from(document.querySelectorAll('.seg-btn'));
+      const statusEl = document.getElementById('density-status');
+      const themeLinks = Array.from(document.querySelectorAll('[data-theme-choice]'));
+      let currentDensity = 'Compact';
+      let currentTheme = 'Auto';
+
+      function syncStatus() {
+        if (statusEl) {
+          statusEl.textContent = `Active density: ${currentDensity} | Theme: ${currentTheme}`;
+        }
+      }
+
+      for (const btn of segButtons) {
+        btn.addEventListener('click', () => {
+          const nextDensity = btn.dataset.density || 'Compact';
+          if (nextDensity === currentDensity) {
+            return;
+          }
+          currentDensity = nextDensity;
+          for (const other of segButtons) {
+            other.setAttribute('aria-pressed', String(other === btn));
+          }
+          syncStatus();
+        });
+      }
+
+      for (const link of themeLinks) {
+        link.addEventListener('click', () => {
+          currentTheme = link.dataset.themeChoice || 'Auto';
+          syncStatus();
+        });
+      }
+    })();
+  </script>
+</body>
+</html>

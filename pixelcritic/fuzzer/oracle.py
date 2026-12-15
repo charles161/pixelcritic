@@ -1612,10 +1612,31 @@ _CLICK_PROBE_COMMON_JS: str = (
     );
 
     const ariaCurrent = (el.getAttribute("aria-current") || "").trim().toLowerCase();
+    const isAriaPressedButton = (node) => {
+      if (!node || node.nodeType !== 1 || !node.hasAttribute("aria-pressed")) return false;
+      const nTag = (node.tagName || "").toLowerCase();
+      const nRole = (node.getAttribute("role") || "").trim().toLowerCase();
+      return nTag === "button" || nRole === "button";
+    };
+    let isGroupedPressedSelection = false;
+    if (el.getAttribute("aria-pressed") === "true") {
+      const groupHost = el.closest('[role="group"], [role="radiogroup"], [role="tablist"]');
+      if (groupHost) {
+        const groupBtns = Array.from(groupHost.querySelectorAll("[aria-pressed]")).filter(
+          isAriaPressedButton
+        );
+        isGroupedPressedSelection = groupBtns.length >= 2 && groupBtns.some((n) => n !== el);
+      } else if (el.parentElement) {
+        const siblingBtns = Array.from(el.parentElement.children || []).filter(
+          isAriaPressedButton
+        );
+        isGroupedPressedSelection = siblingBtns.length >= 2 && siblingBtns.some((n) => n !== el);
+      }
+    }
     const isAlreadyActiveSelection = Boolean(
       (role === "tab" && el.getAttribute("aria-selected") === "true") ||
         el.getAttribute("aria-selected") === "true" ||
-        el.getAttribute("aria-pressed") === "true" ||
+        isGroupedPressedSelection ||
         (ariaCurrent && ariaCurrent !== "false") ||
         (tag === "input" && inputType === "radio" && Boolean(el.checked))
     );
@@ -2425,6 +2446,16 @@ def detect_differential_visual_exploits(
                         }
                         return false;
                     };
+                    const isHeaderOrNavEl = (el) => {
+                        if (!el) return false;
+                        const tag = (el.tagName || '').toLowerCase();
+                        const role = (el.getAttribute('role') || '').toLowerCase();
+                        if (tag === 'header' || tag === 'nav' || role === 'banner' || role === 'navigation') {
+                            return true;
+                        }
+                        const idCls = ((el.id || '') + ' ' + (typeof el.className === 'string' ? el.className : '')).toLowerCase();
+                        return /(?:^|[\s_-])(topbar|navbar|header|nav)(?:$|[\s_-])/i.test(idCls);
+                    };
                     for (const sel of sels) {
                         let node = null;
                         try { node = document.querySelector(sel); } catch (_) { continue; }
@@ -2434,6 +2465,7 @@ def detect_differential_visual_exploits(
                             is_xss_canary: node.hasAttribute('data-pc-xss-canary')
                                 || Boolean(node.querySelector && node.querySelector('[data-pc-xss-canary="1"]')),
                             is_modal_occluder: isIntentionalOverlayEl(node),
+                            is_header_or_nav: isHeaderOrNavEl(node),
                         };
                     }
                     return out;
@@ -2455,13 +2487,15 @@ def detect_differential_visual_exploits(
         if d.category == "z_index_occlusion":
             occ_sel = str((d.evidence or {}).get("occluder_selector") or d.selector or "")
             occ_meta = dom_meta.get(occ_sel, meta)
-            # Only skip when an open modal backdrop itself is reported as the occluder of
-            # background page content — NEVER skip when a sticky header/banner occludes a modal!
-            if occ_meta.get("is_modal_occluder") and not (
-                "topbar" in (d.explanation or "").lower()
-                or "header" in (d.explanation or "").lower()
-                or "nav" in (d.explanation or "").lower()
-            ):
+            # Only skip when an open modal/dropdown/popover itself is the occluder of
+            # background page content — NEVER skip when a sticky header/topbar/nav occludes a modal!
+            is_header_occluder = bool(
+                occ_meta.get(
+                    "is_header_or_nav",
+                    any(tok in occ_sel.lower() for tok in ("topbar", "header", "nav")),
+                )
+            )
+            if occ_meta.get("is_modal_occluder") and not is_header_occluder:
                 continue
         filtered_defects.append(d)
 

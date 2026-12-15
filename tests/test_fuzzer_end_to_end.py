@@ -331,3 +331,196 @@ def test_v22_storage_state_authenticated_session(tmp_path: Path) -> None:
             assert js_findings[0].evidence_level == "reproduced"
         finally:
             httpd.shutdown()
+
+
+def test_v22_safe_mode_blocks_localhost_http_mutations_by_default(tmp_path: Path) -> None:
+    """Default safe_mode=True must block POST mutations on localhost too; explicit opt-in allows them."""
+    import http.server
+    import socketserver
+    import threading
+
+    mutations_received: list[tuple[str, str]] = []
+
+    class _LocalMutateHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            return
+
+        def do_GET(self) -> None:  # noqa: N802
+            body = """<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Localhost Mutation Safety Test</title>
+  <style>
+    body { font-family: system-ui, sans-serif; padding: 24px; background: #ffffff; color: #111827; }
+    button { padding: 10px 16px; font-size: 15px; cursor: pointer; }
+    input { padding: 8px 10px; font-size: 15px; }
+  </style>
+</head>
+<body>
+  <h1>Preferences Workspace</h1>
+  <form id="note-form" method="post" action="/api/mutate">
+    <label for="note-title">Note Title</label>
+    <input id="note-title" name="title" type="text" value="Hello" />
+    <button id="note-save" type="submit">Save Note</button>
+  </form>
+  <button id="sync-btn" type="button">Sync Preferences</button>
+  <div id="sync-status">idle</div>
+  <script>
+    document.getElementById('sync-btn').addEventListener('click', async () => {
+      try {
+        const r = await fetch('/api/mutate', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action: 'sync' }),
+        });
+        document.getElementById('sync-status').textContent = 'status:' + r.status;
+      } catch (_e) {
+        document.getElementById('sync-status').textContent = 'err';
+      }
+    });
+  </script>
+</body>
+</html>""".encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length", "0") or "0")
+            if length > 0:
+                self.rfile.read(length)
+            mutations_received.append(("POST", self.path))
+            resp = json.dumps({"ok": True, "path": self.path}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(resp)))
+            self.end_headers()
+            self.wfile.write(resp)
+
+    class _ThreadingServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
+        daemon_threads = True
+        allow_reuse_address = True
+
+    with _ThreadingServer(("127.0.0.1", 0), _LocalMutateHandler) as httpd:
+        port = httpd.server_address[1]
+        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+        try:
+            url = f"http://127.0.0.1:{port}/"
+
+            # 1. Default safe_mode=True must enforce network-level mutation blocking on localhost
+            mutations_received.clear()
+            res_safe = fuzz_target(
+                FuzzConfig(
+                    target=url,
+                    seed=42,
+                    viewports=("desktop",),
+                    vectors=("states", "inputs"),
+                    max_inputs_per_field=2,
+                    time_budget_s=15.0,
+                    out_dir=str(tmp_path / "localhost_safe_out"),
+                )
+            )
+            assert len(mutations_received) == 0, (
+                f"Default safe_mode=True leaked localhost mutations: {mutations_received}"
+            )
+            assert res_safe.blocked_mutations >= 1, (
+                f"Expected blocked_mutations >= 1 under safe_mode=True, got {res_safe.blocked_mutations}"
+            )
+            assert not any(
+                f.category in ("console_error", "http_5xx_crash") for f in res_safe.findings
+            ), f"Safe-mode 403 must be suppressed cleanly, got: {[f.title for f in res_safe.findings]}"
+
+            # 2. Explicit safe_mode=False, allow_mutations=True permits localhost POST mutations
+            mutations_received.clear()
+            res_mut = fuzz_target(
+                FuzzConfig(
+                    target=url,
+                    seed=42,
+                    viewports=("desktop",),
+                    vectors=("states", "inputs"),
+                    safe_mode=False,
+                    allow_mutations=True,
+                    max_inputs_per_field=2,
+                    time_budget_s=15.0,
+                    out_dir=str(tmp_path / "localhost_mut_out"),
+                )
+            )
+            assert len(mutations_received) >= 1, (
+                "Explicit safe_mode=False, allow_mutations=True must permit localhost POST mutations"
+            )
+            assert res_mut.blocked_mutations == 0
+        finally:
+            httpd.shutdown()
+
+
+def test_v22_bfs_explores_inside_accessible_closable_modal(tmp_path: Path) -> None:
+    """BFS must inspect & enqueue controls inside a working accessible <dialog> BEFORE a11y probe closes it."""
+    html_file = tmp_path / "accessible_modal.html"
+    html_file.write_text(
+        """<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Accessible Modal BFS Test</title>
+  <style>
+    body { font-family: system-ui, sans-serif; padding: 24px; background: #ffffff; color: #111827; }
+    button { padding: 10px 16px; font-size: 15px; cursor: pointer; }
+    dialog { padding: 24px; border: 1px solid #cbd5e1; border-radius: 8px; }
+  </style>
+</head>
+<body>
+  <h1>Workspace</h1>
+  <button id="open-modal-btn" type="button">Open Preferences</button>
+  <dialog id="prefs-dialog" aria-label="Preferences">
+    <h2>Preferences</h2>
+    <p>Press Escape or Close to dismiss.</p>
+    <button id="modal-deep-crash" type="button">Run Diagnostics</button>
+    <button id="close-modal-btn" type="button">Close</button>
+  </dialog>
+  <script>
+    const dlg = document.getElementById('prefs-dialog');
+    document.getElementById('open-modal-btn').addEventListener('click', () => {
+      dlg.showModal();
+    });
+    document.getElementById('close-modal-btn').addEventListener('click', () => {
+      dlg.close();
+    });
+    document.getElementById('modal-deep-crash').addEventListener('click', () => {
+      throw new Error('InsideAccessibleModalCrash: depth-2 modal trigger failed');
+    });
+  </script>
+</body>
+</html>
+""",
+        encoding="utf-8",
+    )
+    res = fuzz_target(
+        FuzzConfig(
+            target=str(html_file),
+            seed=42,
+            viewports=("desktop",),
+            vectors=("states", "a11y"),
+            max_depth=3,
+            time_budget_s=15.0,
+            out_dir=str(tmp_path / "accessible_modal_out"),
+        )
+    )
+    assert res.max_depth_reached >= 2, (
+        f"Expected BFS to descend inside accessible modal (depth >= 2), reached {res.max_depth_reached}"
+    )
+    js_findings = [f for f in res.findings if f.category == "uncaught_js_exception"]
+    assert js_findings, (
+        f"Expected InsideAccessibleModalCrash inside accessible <dialog>, got: {[f.title for f in res.findings]}"
+    )
+    crash = next((f for f in js_findings if "InsideAccessibleModalCrash" in f.summary), None)
+    assert crash is not None, f"Missing InsideAccessibleModalCrash in {[f.summary for f in js_findings]}"
+    assert len(crash.steps) >= 2
+    assert crash.evidence_level == "reproduced"
+    assert not any(
+        f.category in ("modal_unclosable", "keyboard_focus_trap") for f in res.findings
+    ), f"Accessible closable <dialog> must not raise a11y FPs: {[f.title for f in res.findings]}"
+

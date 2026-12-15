@@ -2,13 +2,13 @@
 # Copyright 2026 PixelCritic Contributors
 # Licensed under the Apache License, Version 2.0
 
-"""Multi-stack adversarial UI fuzzing benchmark and Exploit Proof Contact Sheet runner.
+"""Multi-stack adversarial UI fuzzing benchmark and Benchmark Verification Contact Sheet runner.
 
 Evaluates ``pixelcritic.fuzzer.runner.fuzz_target`` across the 5 local multi-stack apps
 in ``tests.fixtures.fuzzer_apps.LocalFuzzerTestbed`` (plus optional ``--url`` targets),
 enforces a strict Determinism Gate on App 2 (seed=42 Run 1 vs Run 2), writes
-``artifacts/phase7/fuzz_benchmark_summary.json``, and composes a crisp visual Exploit
-Proof Contact Sheet PNG at ``artifacts/phase7/fuzz_proof_sheet.png``.
+``artifacts/phase7/fuzz_benchmark_summary.json``, and composes a crisp visual Benchmark
+Verification Contact Sheet PNG at ``artifacts/phase7/fuzz_proof_sheet.png``.
 """
 
 from __future__ import annotations
@@ -104,7 +104,7 @@ FuzzTargetFn = Callable[..., FuzzSummary]
 
 @dataclass(frozen=True)
 class ProofTile:
-    """Single tile rendered onto the Exploit Proof Contact Sheet."""
+    """Single tile rendered onto the Benchmark Verification Contact Sheet."""
 
     app_label: str
     category: str
@@ -259,7 +259,7 @@ def compose_proof_contact_sheet(
     tiles: Sequence[ProofTile],
     output_path: Path,
     *,
-    title: str = "PixelCritic Fuzz — Exploit Proof Contact Sheet",
+    title: str = "PixelCritic Fuzz — Benchmark Verification Contact Sheet",
     subtitle: str = "",
     cols: int = 3,
 ) -> Path:
