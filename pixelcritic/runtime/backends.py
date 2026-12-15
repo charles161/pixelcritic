@@ -279,8 +279,8 @@ class OpenAICompatBackend(InferenceBackend):
         cost_per_1k_usd: float = 0.0,
         api_key_env: str | None = "OPENAI_API_KEY",
         api_key: str | None = None,
-        timeout_s: float = 60.0,
-        max_tokens: int = 512,
+        timeout_s: float = 180.0,
+        max_tokens: int = 640,
         temperature: float = 0.0,
         use_json_schema: bool = False,
         use_json_object: bool = False,
@@ -441,13 +441,14 @@ class HuggingFaceVLMBackend(InferenceBackend):
 
     def __init__(
         self,
-        model_id: str = "Qwen/Qwen3-VL-4B-Instruct",
+        model_id: str = "Qwen/Qwen3.5-4B",
         runtime_label: str | None = None,
         lora_adapter_path: str | Path | None = None,
+        sft_adapter_path: str | Path | None = None,
         dtype: str = "bfloat16",
         device_map: str = "auto",
         attn_implementation: str | None = None,
-        max_new_tokens: int = 384,
+        max_new_tokens: int = 640,
         temperature: float = 0.0,
         trust_remote_code: bool = False,
         min_pixels: int | None = None,
@@ -455,8 +456,9 @@ class HuggingFaceVLMBackend(InferenceBackend):
         lazy_load: bool = True,
     ) -> None:
         self.model_id = model_id
+        self.sft_adapter_path = str(sft_adapter_path) if sft_adapter_path is not None else None
         self.lora_adapter_path = str(lora_adapter_path) if lora_adapter_path is not None else None
-        suffix = "+lora" if self.lora_adapter_path else ""
+        suffix = "+lora" if (self.lora_adapter_path or self.sft_adapter_path) else ""
         self.runtime_label = runtime_label or f"hf-{dtype}{suffix}"
         self.cost_per_1k_usd = 0.0
         self.dtype = dtype
@@ -557,14 +559,17 @@ class HuggingFaceVLMBackend(InferenceBackend):
                 f"Failed to load HuggingFace VLM {self.model_id!r}: {last_exc}"
             ) from last_exc
 
-        if self.lora_adapter_path is not None:
+        if self.sft_adapter_path is not None or self.lora_adapter_path is not None:
             try:
                 from peft import PeftModel  # type: ignore[import-not-found]
             except ImportError as exc:
                 raise RuntimeError(
                     "Loading a LoRA adapter requires 'peft'. Install with: pip install 'pixelcritic[train]'"
                 ) from exc
-            model = PeftModel.from_pretrained(model, self.lora_adapter_path)
+            if self.sft_adapter_path is not None:
+                model = PeftModel.from_pretrained(model, self.sft_adapter_path).merge_and_unload()
+            if self.lora_adapter_path is not None:
+                model = PeftModel.from_pretrained(model, self.lora_adapter_path)
 
         model.eval()
         self._torch = torch
@@ -592,11 +597,26 @@ class HuggingFaceVLMBackend(InferenceBackend):
             },
         ]
 
-        chat_text = processor.apply_chat_template(
-            messages,
-            tokenize=False,
-            add_generation_prompt=True,
-        )
+        if req.mode == "FAST":
+            try:
+                chat_text = processor.apply_chat_template(
+                    messages,
+                    tokenize=False,
+                    add_generation_prompt=True,
+                    enable_thinking=False,
+                )
+            except TypeError:
+                chat_text = processor.apply_chat_template(
+                    messages,
+                    tokenize=False,
+                    add_generation_prompt=True,
+                )
+        else:
+            chat_text = processor.apply_chat_template(
+                messages,
+                tokenize=False,
+                add_generation_prompt=True,
+            )
         inputs = processor(
             text=[chat_text],
             images=[pil_image],

@@ -1088,3 +1088,170 @@ class TestEdgeCases:
         assert args.backend == "hf"
         assert args.model == "Qwen/Qwen3-VL-4B-Instruct"
         assert args.slice_n == 20
+
+    def test_hf_backend_disables_thinking_in_fast_mode_for_qwen35(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        clean_json = _clean_output().model_dump_json()
+        captured_kwargs: list[dict[str, Any]] = []
+
+        class _FakeTensor:
+            def __init__(self, shape: tuple[int, ...]) -> None:
+                self.shape = shape
+
+            def to(self, _device: object) -> _FakeTensor:
+                return self
+
+            def __getitem__(self, _idx: object) -> _FakeTensor:
+                return self
+
+        class _FakeProcessor:
+            def apply_chat_template(
+                self,
+                messages: object,
+                tokenize: bool = False,
+                add_generation_prompt: bool = True,
+                enable_thinking: bool = True,
+            ) -> str:
+                captured_kwargs.append(
+                    {
+                        "tokenize": tokenize,
+                        "add_generation_prompt": add_generation_prompt,
+                        "enable_thinking": enable_thinking,
+                    }
+                )
+                return "<prompt>"
+
+            def __call__(self, **_kwargs: object) -> dict[str, _FakeTensor]:
+                return {"input_ids": _FakeTensor((1, 5))}
+
+            def batch_decode(self, _ids: object, **_kwargs: object) -> list[str]:
+                return [clean_json]
+
+        class _FakeModel:
+            device = "cpu"
+
+            def eval(self) -> _FakeModel:
+                return self
+
+            def generate(self, **_kwargs: object) -> _FakeTensor:
+                return _FakeTensor((1, 10))
+
+        class _NoGrad:
+            def __enter__(self) -> None:
+                return None
+
+            def __exit__(self, *args: object) -> None:
+                return None
+
+        fake_torch = types.SimpleNamespace(
+            bfloat16="bf16",
+            float16="fp16",
+            float32="fp32",
+            cuda=types.SimpleNamespace(is_available=lambda: False, synchronize=lambda: None),
+            inference_mode=lambda: _NoGrad(),
+        )
+        fake_transformers = types.SimpleNamespace(
+            AutoProcessor=types.SimpleNamespace(
+                from_pretrained=lambda *_a, **_kw: _FakeProcessor()
+            ),
+            AutoModelForImageTextToText=types.SimpleNamespace(
+                from_pretrained=lambda *_a, **_kw: _FakeModel()
+            ),
+        )
+
+        monkeypatch.setitem(sys.modules, "torch", fake_torch)
+        monkeypatch.setitem(sys.modules, "transformers", fake_transformers)
+
+        backend = HuggingFaceVLMBackend(dtype="bfloat16", lazy_load=True)
+        assert backend.model_id == "Qwen/Qwen3.5-4B"
+        assert backend.max_new_tokens == 640
+
+        req_fast = InferenceRequest(
+            case_id="q35-fast",
+            viewport="desktop",
+            image_bytes=_make_tiny_jpeg(),
+            mode="FAST",
+        )
+        resp_fast = backend.predict(req_fast)
+        assert resp_fast.error is None
+        assert captured_kwargs[-1]["enable_thinking"] is False
+
+        req_grounded = InferenceRequest(
+            case_id="q35-grounded",
+            viewport="desktop",
+            image_bytes=_make_tiny_jpeg(),
+            mode="GROUNDED",
+        )
+        resp_grounded = backend.predict(req_grounded)
+        assert resp_grounded.error is None
+        assert captured_kwargs[-1]["enable_thinking"] is True
+
+    def test_eval_openai_bench_end_to_end_and_zero_gt_guard(self, tmp_path: Path) -> None:
+        import tarfile
+
+        from scripts.eval_openai_bench import evaluate_server
+
+        clean_json = _clean_output().model_dump_json()
+        src_dir = tmp_path / "inputs_src"
+        (src_dir / "imgs").mkdir(parents=True)
+        (src_dir / "imgs" / "c1.jpg").write_bytes(_make_tiny_jpeg())
+        (src_dir / "imgs" / "c2.jpg").write_bytes(_make_tiny_jpeg())
+        index_payload = {
+            "cases": [
+                {
+                    "case_id": "c1",
+                    "viewport": "desktop",
+                    "image_rel": "imgs/c1.jpg",
+                    "dom_json": "{}",
+                },
+                {
+                    "case_id": "c2",
+                    "viewport": "mobile",
+                    "screenshot_relpath": "imgs/c2.jpg",
+                    "dom_json": None,
+                },
+            ]
+        }
+        (src_dir / "inputs_index.json").write_text(
+            json.dumps(index_payload), encoding="utf-8"
+        )
+        tar_path = tmp_path / "inputs.tar.gz"
+        with tarfile.open(tar_path, "w:gz") as tf:
+            tf.add(src_dir / "inputs_index.json", arcname="inputs_index.json")
+            tf.add(src_dir / "imgs", arcname="imgs")
+
+        backend = OpenAICompatBackend(
+            base_url="http://127.0.0.1:9999/v1",
+            model_id="pixelcritic-4b-q4",
+            runtime_label="llama.cpp-Q4_K_M",
+            api_key_env=None,
+        )
+
+        def _fake_predict(req: InferenceRequest) -> InferenceResponse:
+            return InferenceResponse(
+                case_id=req.case_id,
+                raw_text=clean_json,
+                latency_ms=42.5,
+                cost_usd=0.0,
+                model_id=backend.model_id,
+                error=None,
+            )
+
+        out_preds = tmp_path / "preds.jsonl"
+        out_lat = tmp_path / "latency.json"
+        with mock.patch.object(backend, "predict", side_effect=_fake_predict):
+            summary = evaluate_server(
+                backend=backend,
+                inputs_tar=tar_path,
+                out_preds=out_preds,
+                out_latency=out_lat,
+                latency_probe_n=2,
+                concurrency=1,
+            )
+
+        assert summary["total_cases"] == 2
+        assert summary["errors"] == 0
+        assert summary["single_req_p50_ms"] == pytest.approx(42.5)
+        lines = [json.loads(line) for line in out_preds.read_text(encoding="utf-8").splitlines()]
+        assert [row["case_id"] for row in lines] == ["c1", "c2"]

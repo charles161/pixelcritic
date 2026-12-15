@@ -10,7 +10,7 @@ ADAPTER ./mmproj-pixelcritic-4b-f16.gguf
 PARAMETER temperature 0.0
 PARAMETER top_p 1.0
 PARAMETER num_ctx 4096
-PARAMETER num_predict 512
+PARAMETER num_predict 640
 
 SYSTEM """MODE=FAST
 

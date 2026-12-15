@@ -81,7 +81,7 @@ def _resolve_backend(
             False,
         )
     if kind == "hf":
-        resolved_model = model or "Qwen/Qwen3-VL-4B-Instruct"
+        resolved_model = model or "Qwen/Qwen3.5-4B"
         return (
             HuggingFaceVLMBackend(
                 model_id=resolved_model,
