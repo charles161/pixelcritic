@@ -93,7 +93,7 @@ def _resolve_mcp_backend(
             ),
             False,
         )
-    if model and model.strip().lower() != "oracle":
+    if model and model.strip().lower() not in ("oracle", "deterministic"):
         ollama_url = _normalize_ollama_base_url(
             os.environ.get("OLLAMA_HOST") or "http://localhost:11434"
         )
@@ -116,8 +116,12 @@ def pixelcritic_audit_url(
     verify_fix: bool = True,
     base_url: str | None = None,
     model: str | None = None,
+    repo_root: str | None = None,
+    baseline_path: str | None = None,
+    save_baseline_path: str | None = None,
+    include_taste: bool = False,
 ) -> dict[str, Any]:
-    """Audit a live HTTP(S) URL across viewports with optional live Playwright fix verification."""
+    """Audit a live HTTP(S) URL across viewports with optional verified fix, PR baseline diff, and source map."""
     cleaned_url = url.strip()
     if not cleaned_url.lower().startswith(("http://", "https://")):
         raise ValueError(
@@ -132,6 +136,10 @@ def pixelcritic_audit_url(
         use_oracle_fallback=use_oracle,
         verify_fix=bool(verify_fix),
         allow_network=True,
+        repo_root=repo_root,
+        baseline_path=baseline_path,
+        save_baseline_path=save_baseline_path,
+        include_taste=bool(include_taste),
     )
     return result.to_dict()
 
@@ -144,8 +152,12 @@ def pixelcritic_audit_html(
     annotate_dir: str | None = None,
     base_url: str | None = None,
     model: str | None = None,
+    repo_root: str | None = None,
+    baseline_path: str | None = None,
+    save_baseline_path: str | None = None,
+    include_taste: bool = False,
 ) -> dict[str, Any]:
-    """Audit a local HTML file across viewports with optional patch verification and PNG overlays."""
+    """Audit a local HTML file across viewports with verified repair, PNG overlays, PR diff, and source map."""
     backend, use_oracle = _resolve_mcp_backend(base_url=base_url, model=model)
     result = audit_target(
         Path(html_path),
@@ -156,6 +168,38 @@ def pixelcritic_audit_html(
         verify_fix=bool(verify_fix),
         annotate_dir=annotate_dir,
         allow_network=False,
+        repo_root=repo_root,
+        baseline_path=baseline_path,
+        save_baseline_path=save_baseline_path,
+        include_taste=bool(include_taste),
+    )
+    return result.to_dict()
+
+
+def pixelcritic_diff_baseline(
+    target: str,
+    baseline_path: str,
+    viewports: Sequence[str] = ("desktop", "mobile"),
+    save_baseline: bool = False,
+    repo_root: str | None = None,
+    include_taste: bool = False,
+    verify_fix: bool = False,
+) -> dict[str, Any]:
+    """Run sub-second deterministic visual QA against a PR baseline, returning only NEW regressions + source map."""
+    cleaned = target.strip()
+    is_url = cleaned.lower().startswith(("http://", "https://"))
+    result = audit_target(
+        cleaned if is_url else Path(cleaned),
+        viewports=tuple(viewports),
+        mode="FAST",
+        backend=None,
+        use_oracle_fallback=True,
+        verify_fix=bool(verify_fix),
+        allow_network=is_url,
+        repo_root=repo_root,
+        baseline_path=None if save_baseline else baseline_path,
+        save_baseline_path=baseline_path if save_baseline else None,
+        include_taste=bool(include_taste),
     )
     return result.to_dict()
 
@@ -196,6 +240,7 @@ def pixelcritic_prune_dom(
 _CORE_TOOLS: tuple[Callable[..., Any], ...] = (
     pixelcritic_audit_url,
     pixelcritic_audit_html,
+    pixelcritic_diff_baseline,
     pixelcritic_verify_css_patch,
     pixelcritic_prune_dom,
 )
@@ -225,6 +270,7 @@ __all__ = [
     "create_mcp_server",
     "pixelcritic_audit_html",
     "pixelcritic_audit_url",
+    "pixelcritic_diff_baseline",
     "pixelcritic_prune_dom",
     "pixelcritic_verify_css_patch",
     "run_stdio",

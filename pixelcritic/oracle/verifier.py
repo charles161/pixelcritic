@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import re
 import time
 from collections import defaultdict
 from collections.abc import Sequence
@@ -20,10 +21,33 @@ from pixelcritic.oracle.detector import (
     PageSnapshot,
     detect_defects,
     inspect_selectors,
+    is_non_css_defect,
 )
 from pixelcritic.schema import CSSPatch
 
 PARTIAL_IMPROVEMENT_FRACTION = 0.50
+_IMPORTANT_SUFFIX_RE = re.compile(r"\s*!important\s*$", re.IGNORECASE)
+
+
+def render_patches_css(
+    patches: Sequence[CSSPatch],
+    *,
+    force_important: bool = False,
+) -> str:
+    """Render CSS patches into the exact stylesheet string injected and verified by Playwright."""
+    blocks: list[str] = []
+    for patch in patches:
+        decl_lines: list[str] = []
+        for prop, raw_val in patch.declarations.items():
+            val = raw_val.strip()
+            if force_important:
+                base_val = _IMPORTANT_SUFFIX_RE.sub("", val).strip()
+                decl_lines.append(f"  {prop}: {base_val} !important;")
+            else:
+                decl_lines.append(f"  {prop}: {val};")
+        if decl_lines:
+            blocks.append(f"{patch.selector} {{\n" + "\n".join(decl_lines) + "\n}")
+    return "\n\n".join(blocks)
 
 
 @dataclass(frozen=True)
@@ -41,6 +65,13 @@ class VerificationResult:
     invalid_selectors: list[str]
     partial_improvement: bool
     verify_ms: float
+    verified_css: str = ""
+    force_important: bool = True
+    resolved_count: int = 0
+    remaining_count: int = 0
+    non_css_count: int = 0
+    remaining_css_count: int = 0
+    full_css_fixed: bool = False
 
 
 def _diff_defects(
@@ -108,6 +139,8 @@ def verify_css_patches_on_page(
     viewport: str = "desktop",
     before_snapshot: PageSnapshot | None = None,
     target_categories: Sequence[str] | None = None,
+    *,
+    force_important: bool = True,
 ) -> VerificationResult:
     """Inject CSS patches in-place on a warm loaded page, verify, and restore cleanly."""
     t0 = time.perf_counter()
@@ -148,12 +181,15 @@ def verify_css_patches_on_page(
             before_patch_states=before_patch_states,
             after_patch_states=before_patch_states,
         )
+        non_css_count = sum(1 for d in before.defects if is_non_css_defect(d))
+        remaining_count = len(before.defects)
+        remaining_css_count = remaining_count - non_css_count
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         return VerificationResult(
             passed=False,
             full_page_fixed=False,
             fixed_count=0,
-            total_before=len(before.defects),
+            total_before=remaining_count,
             fixed_fraction=0.0,
             remaining_defects=list(before.defects),
             new_regressions=[],
@@ -161,6 +197,13 @@ def verify_css_patches_on_page(
             invalid_selectors=[],
             partial_improvement=False,
             verify_ms=round(elapsed_ms, 2),
+            verified_css="",
+            force_important=bool(force_important),
+            resolved_count=0,
+            remaining_count=remaining_count,
+            non_css_count=non_css_count,
+            remaining_css_count=remaining_css_count,
+            full_css_fixed=False,
         )
 
     all_tracked_selectors = list(
@@ -168,11 +211,11 @@ def verify_css_patches_on_page(
             patch_selectors + [d.selector for d in before.defects if d.selector]
         )
     )
-    css_rules = "\n".join(patch.to_css_rule(important=True) for patch in patch_list)
+    verified_css = render_patches_css(patch_list, force_important=force_important)
 
     style_handle: ElementHandle | None = None
     try:
-        style_handle = page.add_style_tag(content=css_rules)
+        style_handle = page.add_style_tag(content=verified_css)
         page.evaluate(
             """(el) => {
                 if (el) el.setAttribute('data-pixelcritic-patch', '1');
@@ -229,13 +272,18 @@ def verify_css_patches_on_page(
         and _has_partial_improvement(matched_pairs)
     )
 
+    remaining_count = len(remaining_defects)
+    non_css_count = sum(1 for d in remaining_defects if is_non_css_defect(d))
+    remaining_css_count = remaining_count - non_css_count
+
     passed = bool(
         anti_hack.passed
         and len(invalid_selectors) == 0
         and fixed_count >= 1
         and len(new_regressions) == 0
     )
-    full_page_fixed = bool(passed and len(remaining_defects) == 0)
+    full_page_fixed = bool(passed and remaining_count == 0)
+    full_css_fixed = bool(passed and remaining_css_count == 0)
 
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
     return VerificationResult(
@@ -250,6 +298,13 @@ def verify_css_patches_on_page(
         invalid_selectors=invalid_selectors,
         partial_improvement=partial_improvement,
         verify_ms=round(elapsed_ms, 2),
+        verified_css=verified_css,
+        force_important=bool(force_important),
+        resolved_count=fixed_count,
+        remaining_count=remaining_count,
+        non_css_count=non_css_count,
+        remaining_css_count=remaining_css_count,
+        full_css_fixed=full_css_fixed,
     )
 
 
@@ -259,6 +314,8 @@ def verify_css_patches(
     patches: Sequence[CSSPatch],
     viewport: str = "desktop",
     target_categories: Sequence[str] | None = None,
+    *,
+    force_important: bool = True,
 ) -> VerificationResult:
     """Convenience wrapper that loads HTML on a BrowserPool worker and verifies patches."""
 
@@ -270,6 +327,7 @@ def verify_css_patches(
             viewport=viewport,
             before_snapshot=None,
             target_categories=target_categories,
+            force_important=force_important,
         )
 
     return pool.run(_run, viewport=viewport)
@@ -278,6 +336,7 @@ def verify_css_patches(
 __all__ = [
     "PARTIAL_IMPROVEMENT_FRACTION",
     "VerificationResult",
+    "render_patches_css",
     "verify_css_patches",
     "verify_css_patches_on_page",
 ]

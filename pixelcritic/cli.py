@@ -51,7 +51,7 @@ def _resolve_backend(
     lora: str | None = None,
 ) -> tuple[InferenceBackend | None, bool]:
     kind = backend_name.strip().lower()
-    if kind == "oracle":
+    if kind in ("deterministic", "oracle"):
         return None, True
     if kind == "openai":
         resolved_url = (
@@ -89,7 +89,9 @@ def _resolve_backend(
             ),
             False,
         )
-    raise ValueError(f"Unsupported backend {backend_name!r}; expected oracle, openai, hf, or ollama")
+    raise ValueError(
+        f"Unsupported backend {backend_name!r}; expected deterministic, oracle, openai, hf, or ollama"
+    )
 
 
 def _parse_mode_arg(raw_mode: str) -> AuditMode:
@@ -138,14 +140,33 @@ def _format_human_audit_report(result: AuditRunResult) -> str:
                 f"bbox={bbox} selector={defect.selector}"
             )
             lines.append(f"    {defect.explanation}")
+        if rep.non_css_defects:
+            lines.append(f"  Non-CSS Asset/Markup Issues ({len(rep.non_css_defects)}):")
+            for nc in rep.non_css_defects:
+                lines.append(
+                    f"    - [{nc.get('fix_type', 'asset_or_markup')}] {nc.get('selector', '')}: "
+                    f"{nc.get('reason', '')}"
+                )
+        if rep.rejected_hallucinations:
+            lines.append(
+                f"  Grounded Filter Rejected ({len(rep.rejected_hallucinations)} hallucinated claim(s)):"
+            )
+            for h in rep.rejected_hallucinations:
+                lines.append(
+                    f"    - [{h.get('reason_code', 'ungrounded')}] {h.get('message', '')}"
+                )
         if rep.verification is not None:
             v = rep.verification
             status = "PASS" if (v["passed"] and v["anti_hack"]["passed"]) else "FAIL"
             lines.append(
                 f"  Playwright Verify: {status} "
                 f"(fixed={v['fixed_count']}/{v['total_before']}, "
+                f"remaining_css={v.get('remaining_css_count', v['remaining_count'])}, "
+                f"non_css={v.get('non_css_count', 0)}, "
+                f"full_css_fixed={v.get('full_css_fixed', v['full_page_fixed'])}, "
                 f"full_page_fixed={v['full_page_fixed']}, "
                 f"anti_hack={v['anti_hack']['passed']}, "
+                f"force_important={v.get('force_important', False)}, "
                 f"verify={v['verify_ms']:.1f}ms)"
             )
             if v["anti_hack"]["violations"]:
@@ -154,6 +175,27 @@ def _format_human_audit_report(result: AuditRunResult) -> str:
             lines.append(f"  Annotated before: {rep.before_annotated_path}")
         if rep.after_fixed_path:
             lines.append(f"  Verified after:   {rep.after_fixed_path}")
+
+    if result.source_locations:
+        lines.append("\nMapped Source Locations:")
+        for sel, locs in result.source_locations.items():
+            for loc in locs[:3]:
+                lines.append(
+                    f"  - {sel} -> {loc['file']}:{loc['line']} ({loc['snippet'].strip()})"
+                )
+
+    if result.baseline_diff is not None:
+        bd = result.baseline_diff
+        pr_status = "PASS (0 new regressions)" if bd["new_count"] == 0 else f"FAIL ({bd['new_count']} new regression(s))"
+        lines.append(
+            f"\nPR Baseline Diff: {pr_status} "
+            f"[existing={bd['existing_count']}, fixed={bd['fixed_count']}, ignored={bd['ignored_count']}]"
+        )
+        for nd in bd["new_defects"][:10]:
+            lines.append(
+                f"  + NEW [{nd.get('severity', 'major')}] {nd.get('category', '')} "
+                f"({nd.get('viewport', '')}) {nd.get('selector', '')}"
+            )
 
     if result.css_diff:
         lines.append("\nSuggested CSS Patch:")
@@ -190,12 +232,19 @@ def _cmd_audit(args: argparse.Namespace) -> int:
         annotate_dir=args.annotate,
         allow_network=bool(args.allow_network),
         timeout_ms=int(args.timeout_ms),
+        repo_root=args.repo,
+        baseline_path=args.baseline,
+        save_baseline_path=args.save_baseline,
+        include_taste=bool(args.include_taste),
     )
 
     if args.json:
         sys.stdout.write(json.dumps(result.to_dict(), indent=2, ensure_ascii=False) + "\n")
     else:
         sys.stdout.write(_format_human_audit_report(result))
+
+    if result.baseline_diff is not None:
+        return 2 if int(result.baseline_diff.get("new_count", 0)) > 0 else 0
 
     return 2 if _should_fail_audit(result.verdict, args.fail_on) else 0
 
@@ -292,13 +341,36 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_audit.add_argument(
         "--backend",
-        choices=("oracle", "openai", "hf", "ollama"),
-        default="oracle",
-        help="Inference backend (default: oracle for zero-GPU deterministic CI/local)",
+        choices=("deterministic", "oracle", "openai", "hf", "ollama"),
+        default="deterministic",
+        help="Inference backend (default: deterministic sub-second browser engine; openai/ollama/hf for VLM)",
     )
     p_audit.add_argument("--model", default=None, help="Model ID for openai/ollama/hf backends")
     p_audit.add_argument("--base-url", default=None, help="Base URL for openai or ollama server")
     p_audit.add_argument("--lora", default=None, help="Optional LoRA adapter path for hf backend")
+    p_audit.add_argument(
+        "--repo",
+        type=Path,
+        default=None,
+        help="Optional local repository root to map selectors to source file:line snippets",
+    )
+    p_audit.add_argument(
+        "--baseline",
+        type=Path,
+        default=None,
+        help="Compare against a saved baseline JSON and fail (exit 2) only on NEW PR regressions",
+    )
+    p_audit.add_argument(
+        "--save-baseline",
+        type=Path,
+        default=None,
+        help="Save all detected defects to a versioned baseline JSON for future PR regression diffs",
+    )
+    p_audit.add_argument(
+        "--include-taste",
+        action="store_true",
+        help="Treat subjective taste/anti-slop findings as blocking in --baseline PR diff mode",
+    )
     p_audit.add_argument(
         "--verify-fix",
         action=argparse.BooleanOptionalAction,

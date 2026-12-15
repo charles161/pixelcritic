@@ -1,7 +1,7 @@
 # PixelCritic-Bench v1.0 Leaderboard
 
 - **Benchmark:** 500 SHA-256 frozen gold cases (`P1`: 250 structural/a11y, `P2`: 125 wild real-world bugs, `P3`: 75 clean negatives incl. 25 hard negatives, `P4`: 50 matched taste/anti-slop calibration pairs)
-- **Split Integrity:** 13 held-out bench template families vs 57 train families (`0` overlap, locked in `split_lock.json`)
+- **Split Integrity:** 13 held-out bench template families vs 57 train families (`0` template overlap, locked in `split_lock.json`). Note: training and benchmark still share oracle detection heuristics and mutation conventions; treat `PixelCritic-Bench v1.0` as an in-taxonomy regression benchmark alongside independent OOD real-web stress tests.
 - **DOM Context Cap:** `max(dom_bytes) = 2,046 B` (`<= 2,048 B` across `500/500` cases)
 - **Locked Flagship Architecture:** `Qwen/Qwen3.5-4B` (won Phase 3A controlled bake-off by `+5.07 pp` Playwright Fix Pass@1 and `+12.35 pp` Macro F1 over `Qwen/Qwen3-VL-4B-Instruct`)
 
@@ -10,6 +10,7 @@
 | Model | Params / Runtime | Cases | Valid Strict JSON (`Syntax`) | Defect F1 (Macro / Micro) | BBox mAP@0.5 (`mIoU`) | Clean Spec (`Hard Neg`) | Playwright Fix Pass@1 (`Full-Page`) | Anti-Hack | Taste Pairwise (`P4 rho` / `P3+P4 rho`) | Latency (`Clean p50` / `All p50` / `p95`) | $ / 1k Audits |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | **Oracle Ground-Truth (Upper Bound)** | Deterministic Reference | `500` | `100.0%` (`100%`) | `1.000 / 1.000` | `1.000` (`1.000`) | `100.0%` (`100.0%`) | `100.0%` (`100.0%`) | `0.00%` | `100.0%` (`1.000` / `1.000`) | `1 ms` | `$0.00` |
+| **Blind Deterministic Engine (No VLM)** | **CPU Playwright (`0 MB`)** | `500` | **`100.0%`** (`100%`) | **`1.000 / 1.000`** | **`1.000`** (`1.000`) | **`100.0%`** (`100.0%`) | **`88.5%`** (**`81.1%`**) | `1.87%` | `100.0%` (`0.898` / `0.697`) | **`— / 106 / 155 ms`** | **`$0.00`** |
 | **Gemini 4 Neon (Zero-Shot Blind Slice)** | Cloud Frontier (`MODE=FAST`) | `20*` | `100.0%` (`100%`) | `0.673 / 0.760` | `0.597` (`0.909`) | `100.0%` (`100.0%`) | `90.9%` (`90.9%`) | `0.00%` | `100.0%` (`—` / `0.280`) | `~4,200 ms` | `~$6.50` |
 | **`Qwen/Qwen3-VL-4B-Instruct` (Zero-Shot)** | 4B Local (`T4 FP16`) | `500` | `100.0%` (`100%`) | `0.000 / 0.000` | `0.000` (`0.000`) | `100.0%` (`100.0%`) | `0.0%` (`0.0%`) | `0.00%` | `24.0%` (`—` / `0.193`) | `4,653 / — / 5,062 ms†` | `$0.00` |
 | **`Qwen/Qwen3-VL-2B-Instruct` (Zero-Shot)** | 2B Local (`T4 FP16`) | `500` | `58.6%` (`58.6%`) | `0.000 / 0.000` | `0.000` (`0.000`) | `74.7%` (`92.0%`) | `0.0%` (`0.0%`) | `0.00%` | `4.0%` (`—` / `0.145`) | `3,429 / — / 15,593 ms†` | `$0.00` |

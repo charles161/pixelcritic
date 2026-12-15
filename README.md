@@ -1,35 +1,34 @@
 # PixelCritic
 
-**PixelCritic-4B** is an open-source (`Apache-2.0`) 4B Vision-Language Small Language Model (SLM), contamination-free benchmark (`PixelCritic-Bench v1.0`), and closed-loop Playwright verification toolkit for **local UI bug localization, anti-slop visual craft critique, and browser-verified surgical CSS repair**.
+**PixelCritic** is an open-source (`Apache-2.0`), **sub-second local browser-verified visual QA engine for coding agents & CI**, paired with an optional local `4B` Vision-Language SLM (`PixelCritic-4B`, `Qwen3.5-4B` SFT + Playwright RLVR) for subjective taste and visual ambiguity critique.
 
-Built on `Qwen/Qwen3.5-4B` via a 3-stream live-Playwright-verified dataset (`54,804` samples), Stage-1 SFT + unseen wild-bug polish, and Stage-2 online **GSPO + DAPO RLVR** directly against headless Chromium execution rewards with non-negotiable anti-reward-hacking guards.
+- **Deterministic-first (`< 150 ms` warm CPU, `0 MB` weights):** Real Playwright Chromium geometry, alpha-composited WCAG contrast, floating-overlay occlusion, broken-asset detection, sibling-aware surgical CSS auto-repair (`0` `!important` hacks, byte-for-byte verified diffs), anti-hack + collateral CTA-shrink guards, PR baseline regression diffing (`--baseline`), and repository source-file mapping (`--repo`).
+- **Optional 4B VLM escalation (`--backend openai|ollama|hf`):** Local `llama.cpp` GGUF (`Q8_0` / `Q4_K_M`) filtered by strict live-DOM grounding (`grounding.py`) so hallucinated selectors, non-existent tags, and bogus CSS patches for 404 assets are rejected before verification.
 
-## Verified `PixelCritic-Bench v1.0` Results (500 Frozen Cases, Live Chromium Verification)
+## Honest 500-Case Attribution: Deterministic Engine vs. Local 4B VLM (`PixelCritic-Bench v1.0`)
 
-| Model | Runtime / Size | Valid Strict JSON (`Syntax`) | Defect F1 (Macro / Micro) | BBox mAP@0.5 (`mIoU`) | Clean Spec (`Hard Neg`) | Playwright Fix Pass@1 (`Full-Page`) | Anti-Hack | Taste Pairwise (`P4 rho`) | Latency (`Clean p50` / `All p50`) | Cost / 1k |
-| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| `Qwen/Qwen3-VL-4B-Instruct` (Zero-Shot) | 4B FP16 | `100.0%` (`100%`) | `0.000 / 0.000` | `0.000` (`0.000`) | `100.0%` (`100%`) | `0.0%` (`0.0%`) | `0.00%` | `24.0%` (`—`) | `4.65 s / —` | `$0.00` |
-| `Qwen/Qwen3.5-4B` (Zero-Shot) | 4B FP16 | `91.4%` (`91.4%`) | `0.000 / 0.000` | `0.000` (`0.000`) | `100.0%` (`100%`) | `0.0%` (`0.0%`) | `0.00%` | `8.0%` (`—`) | `6.52 s / —` | `$0.00` |
-| **PixelCritic-4B SFT (Stage-1)** | 4B BF16 (`LoRA Soup`) | `95.6%` (`100%`) | `0.813 / 0.817` | `0.699` (`0.984`) | `96.0%` (`100%`) | `80.3%` (`69.3%`) | `0.00%` | `96.0%` (`0.794`) | `2.75 s / 10.02 s` | `$0.00` |
-| **PixelCritic-4B v1.0 BF16 (SFT+RLVR)** | 4B BF16 (`WARP-RL`) | **`97.0%`** (`100%`) | **`0.834 / 0.835`** | **`0.722`** (`0.983`) | **`96.0%`** (`100%`) | `82.9%` (**`71.5%`**) | **`0.00%`** | **`100.0%`** (`0.797`) | `2.39 s / 11.79 s` | `$0.00` |
-| **PixelCritic-4B v1.0 `Q8_0` (Recommended)** | `llama.cpp` (`4.29 GiB`) | `96.6%` (`100%`) | `0.827 / 0.832` | `0.713` (`0.982`) | **`96.0%`** (`100%`) | **`83.7%`** (**`71.5%`**) | **`0.00%`** | **`100.0%`** (**`0.852`**) | `682 ms / 1,455 ms` | **`$0.00`** |
-| **PixelCritic-4B v1.0 `Q4_K_M` (Compact)** | `llama.cpp` (`2.62 GiB`) | `94.8%` (`100%`) | `0.798 / 0.807` | `0.674` (`0.988`) | **`96.0%`** (`100%`) | **`83.2%`** (`69.1%`) | `0.53%` | `96.0%` (`0.845`) | **`668 ms / 1,319 ms`** | **`$0.00`** |
+Following an external technical critique, we benchmarked the **blind deterministic engine alone (`0 MB` weights, CPU)** against our trained `PixelCritic-4B` models on all `500` frozen cases (`bench/v1/manifest.json`, family-disjoint templates; note that `PixelCritic-Bench v1.0` shares oracle/mutator conventions and should be read as a regression benchmark alongside real-web OOD stress tests):
 
-> Full benchmark methodology, per-class F1 breakdown (`11/14` classes at `0.827–0.986` F1), zero-shot failure analysis, and reproduction commands live in [bench/v1/leaderboard.md](bench/v1/leaderboard.md).
+| Engine / Model | Runtime / Size | Valid JSON | Defect F1 (Macro / Micro) | Clean Spec (`Hard Neg`) | Playwright Fix Pass@1 (`Full-Page`) | Real External Sites (`P2_ext`, `n=22`) | Anti-Hack | Taste Pairwise (`P3-only rho`) | Latency (`All p50` / `p95`) |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Deterministic Engine (Default)** | **CPU Playwright (`0 MB`)** | **`100.0%`** | **`1.000 / 1.000`** | **`100.0%`** (`100%`) | **`88.5%`** (**`81.1%`**) | **`100.0%` (`100.0%`)** | `1.87%` | `100.0%` (`0.000`) | **`106 ms / 155 ms`** |
+| **PixelCritic-4B v1.0 `Q8_0`** | A100 `llama.cpp` (`4.29 GiB`) | `96.6%` | `0.827 / 0.832` | `96.0%` (`100%`) | `83.7%` (`71.5%`) | `22.7%` (`4.5%`) | **`0.00%`** | **`100.0%`** (**`0.230`**) | `1,455 ms / 2,954 ms` |
+| **PixelCritic-4B v1.0 `Q4_K_M`** | A100 `llama.cpp` (`2.62 GiB`) | `94.8%` | `0.798 / 0.807` | `96.0%` (`100%`) | `83.2%` (`69.1%`) | `22.7%` (`4.5%`) | `0.53%` | `96.0%` (`0.194`) | `1,319 ms / 2,621 ms` |
+| `Qwen/Qwen3.5-4B` (Zero-Shot) | 4B FP16 | `91.4%` | `0.000 / 0.000` | `100.0%` (`100%`) | `0.0%` (`0.0%`) | `0.0%` (`0.0%`) | `0.00%` | `8.0%` (`—`) | `6,516 ms / 26,830 ms` |
+
+**Takeaway:** The deterministic browser engine handles structural/accessibility bugs faster (`13.7x` faster than an A100 GPU, `~500x` faster than CPU VLM) and generalizes dramatically better to unseen real websites (`100%` vs `22.7%`), while the 4B VLM adds complementary root-cause fixes on `P1` (`375/375` union Fix@1) and non-constant clean-page aesthetic scoring (`P3-only rho = 0.230` vs `0.000`). Full progression & methodology live in [bench/v1/leaderboard.md](bench/v1/leaderboard.md).
 
 ## Why PixelCritic Works
 
-1. **14-Class Defect & Anti-Slop Taxonomy (`pixelcritic/taxonomy.py`, `pixelcritic/schema.py`):**
-   - **10 Structural & Accessibility classes:** `horizontal_overflow`, `text_clipping_truncation`, `element_overlap_collision`, `wcag_contrast_fail`, `touch_target_under_44px`, `nav_wrap_break`, `z_index_occlusion`, `broken_or_unmatted_image`, `baseline_grid_misalignment`, `viewport_cta_below_fold_or_cut`.
-   - **4 Calibrated Craft & Anti-Slop classes:** `ai_slop_card_or_badge_confetti`, `typography_hierarchy_collapse`, `cramped_spacing_or_dead_void`, `material_or_palette_clash`.
-   - Strict Pydantic v2 JSON contract (`[x1, y1, x2, y2]` `0..1000` boxes, selector-grounded CSS patches, `MODE=FAST` and `MODE=GROUNDED`) plus `llama.cpp` GBNF grammar generation.
-2. **Deterministic `<= 2,048 B` DOM Pruner (`pixelcritic/dom_pruner.py`):**
-   - Extracts viewport geometry, alpha-composited WCAG contrast, canonical CSS selectors, anomaly flags, and fold anchors while hard-capping UTF-8 payload size at `<= 2 KB`.
-3. **Closed-Loop Playwright Oracle & Anti-Hack Verifier (`pixelcritic/oracle/`):**
-   - Persistent Chromium pool (`browser_pool.py`) with offline route blocking (`1440x900` desktop, `390x844` mobile) and `~34 ms` warm in-place `add_style_tag` CSS patch verification (`verifier.py`).
-   - Hard anti-reward-hacking guards (`anti_hack.py`) reject global wipeouts (`*, html, body, :root`), element hiding (`display:none`, `visibility:hidden`, `opacity<0.15`), off-screen banishment, cross-class regressions, and blank-canvas drops.
-4. **Zero-Contamination `PixelCritic-Bench v1.0` (`bench/v1/`):**
-   - 500 SHA-256 frozen cases (`P1`: 250 structural/a11y, `P2`: 125 wild real-world bugs, `P3`: 75 clean incl. 25 hard negatives, `P4`: 50 matched craft-vs-slop pairs) locked with disjoint template families (`split_lock.json`) and 64-bit DCT pHash + 128-perm DOM MinHash firewall (`dedup_pack.py`).
+1. **Sub-Second Browser Oracle & Verified Surgical Auto-Repair (`pixelcritic/oracle/`):**
+   - **14-Class Defect & Anti-Slop Taxonomy (`pixelcritic/taxonomy.py`, `pixelcritic/schema.py`):** 10 structural/accessibility classes (`horizontal_overflow`, `text_clipping_truncation`, `element_overlap_collision`, `wcag_contrast_fail`, `touch_target_under_44px`, `nav_wrap_break`, `z_index_occlusion`, `broken_or_unmatted_image`, `baseline_grid_misalignment`, `viewport_cta_below_fold_or_cut`) + 4 craft/anti-slop classes.
+   - **Sibling-Aware Auto-Repair (`auto_repair.py`):** Groups sibling components (`.size-chip`, `.kpi-delta`, `.slop-pill`) with live-DOM purity checks so primary CTAs are never shrunk, pairs light/dark contrast-safe colors on slop cleanup, restores occluding floating overlays into flow, and **strictly separates non-CSS asset errors** (e.g. 404 `<img src>`) instead of emitting bogus `object-fit` CSS.
+   - **Byte-for-Byte Verified Diffs & Anti-Hack Guards (`verifier.py`, `anti_hack.py`):** Verifies plain CSS (`force_important=False` by default, so verified CSS == exported CSS == after screenshot) and blocks global wipeouts (`*, html, body, :root`), element hiding (`display:none`, `opacity<0.15`), off-screen banishment, cross-class regressions, and **collateral CTA/button shrink (>25%)**.
+2. **Grounded `<= 2,048 B` DOM Pruner & Hallucination Filter (`pixelcritic/dom_pruner.py`, `pixelcritic/runtime/grounding.py`):**
+   - Stamps deterministic `data-pc-id` handles, collapses identical sibling groups (`button.size-chip (x4)`), packs categories round-robin within `<= 2 KB`, and hard-rejects fabricated VLM selectors, non-existent tag claims (`h1` when `h1:0`), and CSS patches on missing 404 images.
+3. **Coding-Agent & CI Workflow (`pixelcritic/runtime/baseline.py`, `pixelcritic/cli.py`, `pixelcritic/mcp_server.py`):**
+   - **PR Baseline Diff (`--save-baseline` / `--baseline`):** Fails CI (`exit 2`) **only on NEW regressions introduced by a PR** (ignoring pre-existing tech debt on legacy pages and non-blocking subjective taste rules unless `--include-taste`).
+   - **Source-File Mapping (`--repo`):** Maps defect and patch selectors directly to exact `file:line` snippets across `.css`, `.scss`, `.html`, `.tsx`, `.jsx`, `.vue`, and `.svelte`.
 
 ## Quickstart
 
@@ -40,13 +39,17 @@ pip install -e ".[dev]"
 playwright install chromium
 ```
 
-### 2. Run a Local Visual Audit with Live CSS Verification & Annotated Proofs
+### 2. Run a Sub-Second Local Audit, PR Baseline Diff, & Source Map
 
 ```bash
-# Zero-GPU deterministic oracle audit (great for CI)
-pixelcritic audit ./index.html --viewport both --verify-fix --annotate ./qa_report
+# Sub-second deterministic audit + byte-for-byte verified plain CSS + before/after PNGs
+pixelcritic audit ./index.html --viewport both --verify-fix --annotate ./qa_report --repo .
 
-# Against a local PixelCritic-4B llama-server (Q8_0 or Q4_K_M)
+# PR regression gate on any live app or legacy site (fail ONLY on new regressions)
+pixelcritic audit http://localhost:3000 --viewport both --save-baseline .pixelcritic-baseline.json
+pixelcritic audit http://localhost:3000 --viewport both --baseline .pixelcritic-baseline.json --repo .
+
+# Optional: escalate to local PixelCritic-4B llama-server (with live-DOM grounding filter)
 llama-server \
   -m pixelcritic-4b-Q8_0.gguf \
   --mmproj mmproj-pixelcritic-4b-f16.gguf \
@@ -63,17 +66,17 @@ pixelcritic audit http://localhost:3000 \
   --fail-on broken
 ```
 
-### 3. Ollama, MCP Server & GitHub Action
+### 3. MCP Server (Claude Code / Cursor / Codex), Ollama & GitHub Action
 
 ```bash
-# Ollama (using integrations/ollama/Modelfile)
+# MCP Server for coding agents (5 tools: audit_url, audit_html, diff_baseline, verify_css_patch, prune_dom)
+pixelcritic-mcp
+
+# Ollama (optional local 4B VLM via integrations/ollama/Modelfile)
 ollama create pixelcritic -f integrations/ollama/Modelfile
 pixelcritic audit http://localhost:3000 --backend ollama --model pixelcritic --verify-fix
 
-# MCP Server for coding agents (4 tools: audit_url, audit_html, verify_css_patch, prune_dom)
-pixelcritic-mcp
-
-# Extract <=2KB pruned DOM summary or verify an existing CSS patch JSON
+# Standalone <=2KB DOM pruner or live CSS patch verifier
 pixelcritic prune ./index.html --viewport mobile
 pixelcritic verify ./index.html --css-json ./patch.json --viewport desktop
 ```

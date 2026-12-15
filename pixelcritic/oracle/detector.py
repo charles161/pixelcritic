@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from playwright.sync_api import Page
@@ -28,6 +28,26 @@ class DetectedDefect:
     higher_is_better: bool
     explanation: str
     element_signature: str
+    evidence: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def is_non_css(self) -> bool:
+        """Return True when this defect requires an asset/markup fix rather than CSS."""
+        return is_non_css_defect(self)
+
+
+def is_non_css_defect(defect: DetectedDefect) -> bool:
+    """Return True when a detected defect cannot be honestly fixed via CSS alone."""
+    ev = defect.evidence or {}
+    if ev.get("asset_missing") is True or ev.get("fix_type") == "asset_or_markup":
+        return True
+    if ev.get("css_fixable") is False:
+        return True
+    if defect.category == "broken_or_unmatted_image":
+        low = defect.explanation.lower()
+        if "failed to load" in low or "naturalwidth=0" in low:
+            return True
+    return False
 
 
 @dataclass(frozen=True)
@@ -42,6 +62,7 @@ class PageSnapshot:
     fold_interactive_count: int
     element_states: dict[str, dict[str, Any]]
     scores: dict[str, float]
+    interactive_controls: dict[str, dict[str, Any]] = field(default_factory=dict)
 
 
 _SHARED_DOM_HELPERS_JS: str = r"""
@@ -355,6 +376,16 @@ _SHARED_DOM_HELPERS_JS: str = r"""
       rect.left < vw &&
       rect.bottom > 0 &&
       rect.top < vh;
+    const tag = el.tagName.toLowerCase();
+    const role = (el.getAttribute("role") || "").toLowerCase();
+    const isInteractive =
+      (tag === "a" && el.hasAttribute("href")) ||
+      tag === "button" ||
+      (tag === "input" && (el.getAttribute("type") || "text").toLowerCase() !== "hidden") ||
+      tag === "select" ||
+      tag === "textarea" ||
+      tag === "summary" ||
+      ["button", "tab", "link", "menuitem", "switch", "checkbox"].includes(role);
     return {
       visible,
       display: effDisplay,
@@ -371,7 +402,11 @@ _SHARED_DOM_HELPERS_JS: str = r"""
       in_viewport: inViewport,
       is_decorative: isDecorativeEl(el, st, rect, txt.length),
       text_len: txt.length,
-      tag: el.tagName.toLowerCase(),
+      tag,
+      classes: cleanClasses(el),
+      signature: domSignature(el),
+      parent_signature: el.parentElement ? domSignature(el.parentElement) : "",
+      is_interactive: isInteractive,
       position: st.position || "static",
       transform: st.transform || "none",
     };
@@ -767,27 +802,6 @@ _DETECT_DEFECTS_JS: str = (
   // =========================================================================
   // 3. element_overlap_collision (critical)
   // =========================================================================
-  const getFixedStickyRoot = (el) => {
-    let cur = el;
-    while (cur && cur.nodeType === 1 && cur !== docEl && cur !== body) {
-      const pos = window.getComputedStyle(cur).position;
-      if (pos === "fixed" || pos === "sticky") return cur;
-      cur = cur.parentElement;
-    }
-    return null;
-  };
-
-  const getHighZOverlayRoot = (el) => {
-    let cur = el;
-    while (cur && cur.nodeType === 1 && cur !== docEl && cur !== body) {
-      const cs = window.getComputedStyle(cur);
-      const zi = parseInt(cs.zIndex, 10);
-      if (cs.position === "absolute" && Number.isFinite(zi) && zi >= 50) return cur;
-      cur = cur.parentElement;
-    }
-    return null;
-  };
-
   const isIntentionalBgMedia = (el, rect, st) => {
     const tag = el.tagName.toLowerCase();
     if (!["img", "video", "canvas", "svg"].includes(tag)) return false;
@@ -819,6 +833,49 @@ _DETECT_DEFECTS_JS: str = (
       if (rect.width >= vw * 0.7 && rect.height >= vh * 0.45) return true;
     }
     return false;
+  };
+
+  const isAbsOverlayCandidate = (el, st, rect, fullTxt) => {
+    if (!el || st.position !== "absolute") return false;
+    const area = rect.width * rect.height;
+    if (area < 1600) return false;
+    if (st.pointerEvents === "none") return false;
+    if (isIntentionalBgMedia(el, rect, st)) return false;
+    const clsStr = cleanClasses(el).join(" ");
+    if (el.classList.contains("scrim") || /(?:^|\s|[-_])(scrim|backdrop|bg-photo|hero-bg)/i.test(clsStr)) {
+      return false;
+    }
+    const zi = parseInt(st.zIndex, 10);
+    if (Number.isFinite(zi) && zi < 0) return false;
+    if (Number.isFinite(zi) && zi >= 10) return true;
+    const bgCol = parseColor(st.backgroundColor);
+    const hasSurface = bgCol.a >= 0.25 || (st.backgroundImage && st.backgroundImage !== "none");
+    return hasSurface && fullTxt.length > 0;
+  };
+
+  const getFixedStickyRoot = (el) => {
+    let cur = el;
+    while (cur && cur.nodeType === 1 && cur !== docEl && cur !== body) {
+      const pos = window.getComputedStyle(cur).position;
+      if (pos === "fixed" || pos === "sticky") return cur;
+      cur = cur.parentElement;
+    }
+    return null;
+  };
+
+  const getHighZOverlayRoot = (el) => {
+    let cur = el;
+    while (cur && cur.nodeType === 1 && cur !== docEl && cur !== body) {
+      const cs = window.getComputedStyle(cur);
+      if (cs.position === "absolute") {
+        const m = metaMap.get(cur);
+        const r = m ? m.rect : cur.getBoundingClientRect();
+        const txt = m ? m.fullTxt : visibleText(cur);
+        if (isAbsOverlayCandidate(cur, cs, r, txt)) return cur;
+      }
+      cur = cur.parentElement;
+    }
+    return null;
   };
 
   const overlapNodes = [];
@@ -1077,34 +1134,44 @@ _DETECT_DEFECTS_JS: str = (
   // =========================================================================
   // 7. z_index_occlusion (critical)
   // =========================================================================
-  const occluders = [];
+  const rawOccluders = [];
   for (const rec of metaList) {
     if (!rec.inFold || rec.ariaHidden) continue;
     if (rec.st.pointerEvents === "none") continue;
     const pos = rec.st.position;
-    const zi = parseInt(rec.st.zIndex, 10);
     const isFixedSticky = pos === "fixed" || pos === "sticky";
-    const isHighZAbs = pos === "absolute" && Number.isFinite(zi) && zi >= 50 && (rec.rect.width * rec.rect.height) >= 1600;
-    if (isFixedSticky || isHighZAbs) {
-      occluders.push(rec);
+    const isAbsOverlay = isAbsOverlayCandidate(rec.el, rec.st, rec.rect, rec.fullTxt);
+    if (isFixedSticky || isAbsOverlay) {
+      rawOccluders.push(rec);
     }
   }
+  const occluders = rawOccluders.filter(
+    (occ) => !rawOccluders.some((other) => other !== occ && other.el.contains(occ.el))
+  );
 
   const occlusionTargets = metaList.filter((rec) => {
     if (!rec.inFold || rec.ariaHidden) return false;
     if (rec.rect.width < 12 || rec.rect.height < 12) return false;
+    if (["img", "svg", "video", "canvas"].includes(rec.tag)) return false;
     return (
-      /^(h1|h2|h3|p|button|a|input|select|textarea)$/.test(rec.tag) ||
-      rec.el.hasAttribute("data-primary-cta")
+      /^(h[1-6]|p|button|a|input|select|textarea|li|td|th|dt|dd|label|figcaption|blockquote|pre)$/.test(rec.tag) ||
+      rec.el.hasAttribute("data-primary-cta") ||
+      rec.isInteractive ||
+      rec.dTxt.length > 0
     );
   });
 
   for (const occ of occluders) {
+    const isTopDockedHeader =
+      occ.tag === "header" ||
+      (occ.rect.top <= 24 && occ.rect.height <= 140 && occ.rect.width >= vw * 0.7);
     const isBottomDockedBar =
       occ.st.position === "fixed" &&
       occ.rect.bottom >= vh - 8 &&
       occ.rect.top >= vh * 0.78 &&
       occ.rect.height <= 120;
+    const isFloatingOverlay = !isTopDockedHeader && !isBottomDockedBar;
+    const floatingHitsByContainer = new Map();
 
     for (const tgt of occlusionTargets) {
       if (occ.el === tgt.el || occ.el.contains(tgt.el) || tgt.el.contains(occ.el)) continue;
@@ -1149,20 +1216,82 @@ _DETECT_DEFECTS_JS: str = (
       }
       if (!hitOccluder) continue;
 
-      const reportEl = occ.st.position === "absolute" ? occ.el : tgt.el;
+      if (isFloatingOverlay) {
+        const cardContainer = tgt.el.closest("article, .pc-card, .pc-kpi, .kpi-box") || tgt.el;
+        const keyEl = (cardContainer && !cardContainer.contains(occ.el)) ? cardContainer : tgt.el;
+        const existing = floatingHitsByContainer.get(keyEl);
+        if (!existing) {
+          floatingHitsByContainer.set(keyEl, {
+            keyEl,
+            bestTgt: tgt,
+            maxRatio: occRatio,
+            x1: ix1,
+            y1: iy1,
+            x2: ix2,
+            y2: iy2,
+          });
+        } else {
+          existing.x1 = Math.min(existing.x1, ix1);
+          existing.y1 = Math.min(existing.y1, iy1);
+          existing.x2 = Math.max(existing.x2, ix2);
+          existing.y2 = Math.max(existing.y2, iy2);
+          if (occRatio > existing.maxRatio) {
+            existing.maxRatio = occRatio;
+            existing.bestTgt = tgt;
+          }
+        }
+        continue;
+      }
+
+      const occSel = buildUniqueSelector(occ.el);
+      const tgtSel = buildUniqueSelector(tgt.el);
       const occSig = `${domSignature(occ.el)}|${domSignature(tgt.el)}`;
       addDefect({
         category: "z_index_occlusion",
         severity: "critical",
         viewport: viewportKind,
         bbox_1000: toBbox1000(ix1 - 4, iy1 - 4, ix2 + 4, iy2 + 4),
-        selector: buildUniqueSelector(reportEl),
+        selector: tgtSel,
         metric_value: Math.round(occRatio * 1000) / 1000,
         threshold: 0.0,
         higher_is_better: false,
         explanation: `Fixed/overlay element occludes ${Math.round(occRatio * 100)}% of target content (verified by elementFromPoint).`,
         element_signature: occSig,
+        evidence: {
+          occluder_selector: occSel,
+          occluder_position: occ.st.position,
+          occluded_selector: tgtSel,
+          occlusion_ratio: Math.round(occRatio * 1000) / 1000,
+          is_floating_overlay: false,
+        },
       });
+    }
+
+    if (isFloatingOverlay && floatingHitsByContainer.size > 0) {
+      const occSel = buildUniqueSelector(occ.el);
+      for (const hit of floatingHitsByContainer.values()) {
+        const occludedSel = buildUniqueSelector(hit.keyEl);
+        const occSig = `${domSignature(occ.el)}|${domSignature(hit.keyEl)}`;
+        addDefect({
+          category: "z_index_occlusion",
+          severity: "critical",
+          viewport: viewportKind,
+          bbox_1000: toBbox1000(hit.x1 - 4, hit.y1 - 4, hit.x2 + 4, hit.y2 + 4),
+          selector: occSel,
+          metric_value: Math.round(hit.maxRatio * 1000) / 1000,
+          threshold: 0.0,
+          higher_is_better: false,
+          explanation: `Floating ${occ.st.position} overlay (${occSel}) occludes ${Math.round(hit.maxRatio * 100)}% of ${occludedSel} (verified by elementFromPoint).`,
+          element_signature: occSig,
+          evidence: {
+            occluder_selector: occSel,
+            occluder_position: occ.st.position,
+            occluded_selector: occludedSel,
+            occlusion_ratio: Math.round(hit.maxRatio * 1000) / 1000,
+            is_floating_overlay: true,
+          },
+        });
+      }
     }
   }
 
@@ -1173,6 +1302,7 @@ _DETECT_DEFECTS_JS: str = (
     if (rec.tag !== "img") continue;
     if (!rec.nearFold || rec.ariaHidden) continue;
     const img = rec.el;
+    const imgSrc = img.getAttribute("src") || img.currentSrc || "";
     const isBroken = !img.complete || img.naturalWidth === 0 || img.naturalHeight === 0;
     if (isBroken) {
       const x1 = rec.rect.left;
@@ -1190,6 +1320,16 @@ _DETECT_DEFECTS_JS: str = (
         higher_is_better: false,
         explanation: `Image failed to load (complete=${img.complete}, naturalWidth=${img.naturalWidth}).`,
         element_signature: domSignature(img),
+        evidence: {
+          reason: "asset_missing",
+          asset_missing: true,
+          fix_type: "asset_or_markup",
+          css_fixable: false,
+          src: imgSrc,
+          complete: Boolean(img.complete),
+          natural_width: Number(img.naturalWidth || 0),
+          natural_height: Number(img.naturalHeight || 0),
+        },
       });
       continue;
     }
@@ -1213,6 +1353,18 @@ _DETECT_DEFECTS_JS: str = (
             higher_is_better: false,
             explanation: `Image aspect ratio is distorted by ${Math.round(distortion * 100)}% under object-fit: fill.`,
             element_signature: domSignature(img),
+            evidence: {
+              reason: "aspect_ratio_distortion",
+              asset_missing: false,
+              fix_type: "css",
+              css_fixable: true,
+              src: imgSrc,
+              natural_width: Number(img.naturalWidth || 0),
+              natural_height: Number(img.naturalHeight || 0),
+              rendered_width: Math.round(rec.rect.width * 100) / 100,
+              rendered_height: Math.round(rec.rect.height * 100) / 100,
+              distortion_ratio: Math.round(distortion * 1000) / 1000,
+            },
           });
           continue;
         }
@@ -1242,6 +1394,16 @@ _DETECT_DEFECTS_JS: str = (
             higher_is_better: false,
             explanation: `Image displays an unmatted solid contrasting box (luma delta ${lumaDelta.toFixed(2)} vs parent surface).`,
             element_signature: domSignature(img),
+            evidence: {
+              reason: "unmatted_solid_box",
+              asset_missing: false,
+              fix_type: "css",
+              css_fixable: true,
+              src: imgSrc,
+              natural_width: Number(img.naturalWidth || 0),
+              natural_height: Number(img.naturalHeight || 0),
+              luma_delta: Math.round(lumaDelta * 1000) / 1000,
+            },
           });
         }
       }
@@ -2054,6 +2216,36 @@ _DETECT_DEFECTS_JS: str = (
     }
   }
 
+  // Snapshot visible interactive/CTA controls for collateral geometry regression checks
+  const interactiveControls = {};
+  for (const rec of metaList) {
+    if (rec.ariaHidden) continue;
+    const clsList = cleanClasses(rec.el);
+    const clsStr = clsList.join(" ");
+    const inputType = rec.tag === "input" ? (rec.el.getAttribute("type") || "").toLowerCase() : "";
+    const isCtaOrBtnControl =
+      rec.tag === "button" ||
+      rec.role === "button" ||
+      rec.el.hasAttribute("data-primary-cta") ||
+      (rec.tag === "input" && (inputType === "submit" || inputType === "button")) ||
+      (rec.tag === "a" && (rec.el.classList.contains("btn") || /(?:^|\s|[-_])(btn|button|cta|primary)/i.test(clsStr)));
+    if (!isCtaOrBtnControl) continue;
+    const sig = domSignature(rec.el);
+    const state = inspectOneElement(rec.el, vw, vh);
+    const isPrimaryCta = Boolean(
+      rec.el.hasAttribute("data-primary-cta") ||
+      inputType === "submit" ||
+      /(?:^|\s|[-_])(buy|checkout|submit|primary|cta|hero-cta|wire)/i.test(clsStr) ||
+      (rec.rect.width >= vw * 0.55 && rec.rect.height >= 40)
+    );
+    interactiveControls[sig] = {
+      ...state,
+      selector: buildUniqueSelector(rec.el),
+      text: rec.fullTxt.slice(0, 60),
+      is_primary_cta: isPrimaryCta,
+    };
+  }
+
   // Build element_states for all detected defect selectors + extraSelectors
   const stateSelectors = new Set();
   for (const d of defects) {
@@ -2072,6 +2264,7 @@ _DETECT_DEFECTS_JS: str = (
     fold_text_chars: foldTextChars,
     fold_interactive_count: foldInteractiveCount,
     element_states: elementStates,
+    interactive_controls: interactiveControls,
   };
 }
 """
@@ -2180,6 +2373,8 @@ def detect_defects(
         if sev not in SEVERITY_RANK:
             sev = "major"
         bbox = _normalize_bbox_tuple(item.get("bbox_1000"))
+        raw_evidence = item.get("evidence")
+        evidence_dict = dict(raw_evidence) if isinstance(raw_evidence, dict) else {}
         parsed_defects.append(
             DetectedDefect(
                 category=cat,
@@ -2192,6 +2387,7 @@ def detect_defects(
                 higher_is_better=bool(item.get("higher_is_better", False)),
                 explanation=str(item.get("explanation", "")),
                 element_signature=str(item.get("element_signature", "")),
+                evidence=evidence_dict,
             )
         )
 
@@ -2207,6 +2403,9 @@ def detect_defects(
 
     scores = _compute_scores(parsed_defects)
 
+    raw_controls = raw.get("interactive_controls")
+    controls_dict = dict(raw_controls) if isinstance(raw_controls, dict) else {}
+
     return PageSnapshot(
         viewport=str(raw.get("viewport", viewport)),
         width=int(raw.get("width", 1440 if viewport == "desktop" else 390)),
@@ -2216,6 +2415,7 @@ def detect_defects(
         fold_interactive_count=int(raw.get("fold_interactive_count", 0)),
         element_states=dict(raw.get("element_states", {})),
         scores=scores,
+        interactive_controls=controls_dict,
     )
 
 
@@ -2224,4 +2424,5 @@ __all__ = [
     "PageSnapshot",
     "detect_defects",
     "inspect_selectors",
+    "is_non_css_defect",
 ]

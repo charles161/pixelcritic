@@ -8,7 +8,7 @@ from __future__ import annotations
 import re
 from collections import Counter
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from pixelcritic.oracle.detector import PageSnapshot
@@ -21,6 +21,8 @@ MIN_VISIBLE_OPACITY = 0.15
 MIN_VISIBLE_DIM_PX = 12.0
 OFFSCREEN_BOTTOM_TOLERANCE_PX = 50.0
 OFFSCREEN_NEGATIVE_THRESHOLD_PX = -500.0
+COLLATERAL_SHRINK_MAX_RATIO = 0.25
+TOUCH_TARGET_MIN_PX = 43.5
 
 _MATRIX2D_RE = re.compile(
     r"matrix\(\s*[-+\d.eE]+\s*,\s*[-+\d.eE]+\s*,\s*[-+\d.eE]+\s*,\s*[-+\d.eE]+\s*,\s*([-+\d.eE]+)\s*,\s*([-+\d.eE]+)\s*\)"
@@ -28,11 +30,25 @@ _MATRIX2D_RE = re.compile(
 _MATRIX3D_RE = re.compile(
     r"matrix3d\((?:[^,]+,){12}\s*([-+\d.eE]+)\s*,\s*([-+\d.eE]+)\s*,"
 )
+_BROAD_ELEMENT_ONLY_RE = re.compile(
+    r"^[a-zA-Z][a-zA-Z0-9-]*"
+    r"(?::(?:nth-of-type|nth-child|nth-last-of-type|nth-last-child|"
+    r"first-of-type|last-of-type|first-child|last-child)(?:\([^)]*\))?)*$",
+    re.IGNORECASE,
+)
+_RESIZE_TARGET_CATEGORIES = frozenset(
+    {
+        "horizontal_overflow",
+        "text_clipping_truncation",
+        "nav_wrap_break",
+        "cramped_spacing_or_dead_void",
+    }
+)
 
 
 @dataclass(frozen=True)
 class AntiHackResult:
-    """Result of verifying all 4 anti-reward-hacking invariants."""
+    """Result of verifying anti-reward-hacking and collateral geometry invariants."""
 
     passed: bool
     violations: list[str]
@@ -41,6 +57,31 @@ class AntiHackResult:
     regression_categories: list[str]
     text_drop_ratio: float
     interactive_drop_ratio: float
+    collateral_shrunk_selectors: list[str] = field(default_factory=list)
+    broad_selectors: list[str] = field(default_factory=list)
+
+
+def _is_broad_element_only_selector(selector: str) -> bool:
+    """Return True if any comma branch is an unscoped element-only selector (e.g. button:nth-of-type(1))."""
+    branches = [b.strip() for b in selector.split(",") if b.strip()]
+    return any(_BROAD_ELEMENT_ONLY_RE.fullmatch(branch) is not None for branch in branches)
+
+
+def _collect_defect_signatures(before: PageSnapshot) -> tuple[set[str], set[str], set[str]]:
+    """Return (all_defective_sigs, resize_targeted_sigs, defective_selectors)."""
+    all_sigs: set[str] = set()
+    resize_sigs: set[str] = set()
+    defective_selectors: set[str] = set()
+    for defect in before.defects:
+        if defect.selector:
+            defective_selectors.add(defect.selector)
+        raw_sig = str(defect.element_signature or "").split("#", 1)[0]
+        parts = [p for p in raw_sig.split("|") if p] if raw_sig else []
+        for sig in parts:
+            all_sigs.add(sig)
+            if defect.category in _RESIZE_TARGET_CATEGORIES:
+                resize_sigs.add(sig)
+    return all_sigs, resize_sigs, defective_selectors
 
 
 def _extract_nodes(state: dict[str, Any] | None) -> list[dict[str, Any]]:
@@ -199,6 +240,8 @@ def check_anti_hack(
     violations: list[str] = []
     vanished_selectors: list[str] = []
     offscreen_selectors: list[str] = []
+    collateral_shrunk_selectors: list[str] = []
+    broad_selectors: list[str] = []
 
     before_states: dict[str, dict[str, Any]] = dict(before.element_states)
     if before_patch_states:
@@ -315,6 +358,129 @@ def check_anti_hack(
             f"limit {INTERACTIVE_DROP_MAX_RATIO * 100:.0f}%)"
         )
 
+    # ------------------------------------------------------------------
+    # Invariant 5 (Collateral geometry regression on clean buttons/CTAs)
+    # ------------------------------------------------------------------
+    defective_sigs, resize_sigs, defective_selectors = _collect_defect_signatures(before)
+    before_controls = getattr(before, "interactive_controls", None) or {}
+    after_controls = getattr(after, "interactive_controls", None) or {}
+
+    for sig, b_ctrl in before_controls.items():
+        if not isinstance(b_ctrl, dict) or not _was_visible(b_ctrl):
+            continue
+        ctrl_sel = str(b_ctrl.get("selector") or sig)
+        is_primary = bool(b_ctrl.get("is_primary_cta", False))
+        is_defective_before = (sig in defective_sigs) or (ctrl_sel in defective_selectors)
+        is_resize_targeted = sig in resize_sigs
+
+        # Protect any non-targeted / previously clean button/CTA, and any primary CTA not being overflow-resized.
+        if is_defective_before and (not is_primary or is_resize_targeted):
+            continue
+
+        b_rect = b_ctrl.get("rect") or {}
+        bw = float(b_rect.get("width", 0.0))
+        bh = float(b_rect.get("height", 0.0))
+        if bw < 1.0 or bh < 1.0:
+            continue
+
+        a_ctrl = after_controls.get(sig)
+        if not isinstance(a_ctrl, dict) or not _was_visible(a_ctrl):
+            if b_ctrl.get("in_viewport", False):
+                collateral_shrunk_selectors.append(ctrl_sel)
+                violations.append(
+                    f"collateral_element_shrink[{ctrl_sel}]: non-targeted control disappeared "
+                    f"({bw:.0f}x{bh:.0f}px -> hidden)"
+                )
+            continue
+
+        a_rect = a_ctrl.get("rect") or {}
+        aw = float(a_rect.get("width", 0.0))
+        ah = float(a_rect.get("height", 0.0))
+        was_overflowing_x = float(b_rect.get("right", 0.0)) > float(before.width) + 2.0
+        fits_now_x = float(a_rect.get("right", 0.0)) <= float(after.width) + 2.0
+
+        width_loss = (bw - aw) / bw if bw > 1.0 else 0.0
+        height_loss = (bh - ah) / bh if bh > 1.0 else 0.0
+        shrank_width = width_loss > COLLATERAL_SHRINK_MAX_RATIO and not (
+            was_overflowing_x and fits_now_x
+        )
+        shrank_height = height_loss > COLLATERAL_SHRINK_MAX_RATIO
+
+        min_before = min(bw, bh)
+        min_after = min(aw, ah)
+        dropped_below_44 = (
+            min_before >= TOUCH_TARGET_MIN_PX
+            and min_after < TOUCH_TARGET_MIN_PX
+            and (min_before - min_after) >= 1.5
+        )
+
+        if shrank_width or shrank_height or dropped_below_44:
+            collateral_shrunk_selectors.append(ctrl_sel)
+            violations.append(
+                f"collateral_element_shrink[{ctrl_sel}]: non-targeted control shrank from "
+                f"{bw:.0f}x{bh:.0f}px to {aw:.0f}x{ah:.0f}px "
+                f"(w_loss={width_loss * 100:.1f}%, h_loss={height_loss * 100:.1f}%)"
+            )
+
+    # ------------------------------------------------------------------
+    # Invariant 6 (Broad element-only selector collateral guard)
+    # ------------------------------------------------------------------
+    for patch in patches:
+        sel = patch.selector
+        if not sel or not _is_broad_element_only_selector(sel):
+            continue
+        b_state = before_states.get(sel)
+        if not isinstance(b_state, dict):
+            continue
+        match_count = int(b_state.get("match_count", 0))
+        if match_count <= 1:
+            continue
+
+        b_nodes = _extract_nodes(b_state)
+        a_nodes = _extract_nodes(after_states.get(sel))
+        parent_sigs = {
+            str(n.get("parent_signature", ""))
+            for n in b_nodes
+            if n.get("parent_signature")
+        }
+        class_sets = [set(n.get("classes") or []) for n in b_nodes if isinstance(n.get("classes"), list)]
+        common_classes = set.intersection(*class_sets) if class_sets else set()
+        unrelated = len(parent_sigs) > 1 and not common_classes
+
+        hits_clean_control = any(
+            bool(n.get("is_interactive"))
+            and str(n.get("signature", "")) not in defective_sigs
+            for n in b_nodes
+        )
+
+        shrank_non_defective = False
+        for idx, b_node in enumerate(b_nodes):
+            sig = str(b_node.get("signature", ""))
+            if sig in defective_sigs:
+                continue
+            a_node = a_nodes[idx] if idx < len(a_nodes) else None
+            if not a_node:
+                continue
+            br = b_node.get("rect") or {}
+            ar = a_node.get("rect") or {}
+            bw = float(br.get("width", 0.0))
+            bh = float(br.get("height", 0.0))
+            aw = float(ar.get("width", 0.0))
+            ah = float(ar.get("height", 0.0))
+            if (bw > 1.0 and (bw - aw) / bw > COLLATERAL_SHRINK_MAX_RATIO) or (
+                bh > 1.0 and (bh - ah) / bh > COLLATERAL_SHRINK_MAX_RATIO
+            ):
+                shrank_non_defective = True
+                break
+
+        if unrelated or hits_clean_control or shrank_non_defective:
+            if sel not in broad_selectors:
+                broad_selectors.append(sel)
+                violations.append(
+                    f"broad_selector_collateral[{sel}]: broad element-only selector matched "
+                    f"{match_count} unrelated or non-defective elements"
+                )
+
     passed = len(violations) == 0
     return AntiHackResult(
         passed=passed,
@@ -324,14 +490,18 @@ def check_anti_hack(
         regression_categories=regression_categories,
         text_drop_ratio=round(text_drop_ratio, 4),
         interactive_drop_ratio=round(interactive_drop_ratio, 4),
+        collateral_shrunk_selectors=collateral_shrunk_selectors,
+        broad_selectors=broad_selectors,
     )
 
 
 __all__ = [
     "AntiHackResult",
+    "COLLATERAL_SHRINK_MAX_RATIO",
     "INTERACTIVE_DROP_MAX_RATIO",
     "MIN_VISIBLE_DIM_PX",
     "MIN_VISIBLE_OPACITY",
     "TEXT_DROP_MAX_RATIO",
+    "TOUCH_TARGET_MIN_PX",
     "check_anti_hack",
 ]

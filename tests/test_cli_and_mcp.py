@@ -637,6 +637,7 @@ def test_mcp_all_four_tools_end_to_end(
     assert set(fake_mcp.registered.keys()) == {
         "pixelcritic_audit_url",
         "pixelcritic_audit_html",
+        "pixelcritic_diff_baseline",
         "pixelcritic_verify_css_patch",
         "pixelcritic_prune_dom",
     }
@@ -748,3 +749,301 @@ def test_github_action_yaml_parses_cleanly_and_has_required_contract() -> None:
     assert "--annotate" in joined
     assert "visual_craft" in joined
     assert "anti_slop" in joined
+
+
+# ---------------------------------------------------------------------------
+# 5. Astra-Pivot End-to-End Integration (Auto-Repair, Grounding, Baseline, Repo Map)
+# ---------------------------------------------------------------------------
+
+
+def test_audit_target_deterministic_repairs_siblings_and_separates_non_css_404(
+    browser_pool: BrowserPool,
+    tmp_path: Path,
+) -> None:
+    """Deterministic audit must verify plain CSS byte-for-byte, fix sibling chips, preserve CTA, and flag 404 assets."""
+    from pixelcritic.runtime.loop import audit_target
+
+    html = """<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>
+  body { margin: 0; font-family: system-ui, sans-serif; background: #fff; color: #111827; padding: 16px; }
+  .chip-row { display: flex; gap: 6px; margin-bottom: 16px; }
+  .size-chip { width: 28px; height: 26px; font-size: 11px; border: 1px solid #d1d5db; background: #f9fafb; color: #111827; }
+  .primary-cta { display: block; width: 100%; height: 52px; background: #111827; color: #fff; border: none; font-size: 16px; }
+  .hero-shot { width: 320px; height: 180px; display: block; margin-top: 16px; }
+</style></head>
+<body>
+  <main>
+    <h1>Veloce Espresso</h1>
+    <div class="chip-row">
+      <button class="size-chip">S</button>
+      <button class="size-chip">M</button>
+      <button class="size-chip">L</button>
+      <button class="size-chip">XL</button>
+    </div>
+    <button class="primary-cta">Complete Order</button>
+    <img class="hero-shot" src="missing-hero-404.png" alt="Espresso machine">
+  </main>
+</body></html>"""
+    page_path = tmp_path / "checkout.html"
+    page_path.write_text(html, encoding="utf-8")
+
+    result = audit_target(
+        page_path,
+        viewports=("mobile",),
+        mode="FAST",
+        backend=None,
+        use_oracle_fallback=True,
+        verify_fix=True,
+        pool=browser_pool,
+    )
+    rep = result.reports[0]
+    assert rep.verification is not None
+    assert rep.verification["anti_hack"]["passed"] is True
+    assert rep.verification["full_css_fixed"] is True
+    assert rep.verification["force_important"] is False
+    assert rep.verification["verified_css"] == rep.css_diff
+    assert "!important" not in rep.css_diff
+    assert "object-fit" not in rep.css_diff
+    assert len(rep.non_css_defects) == 1
+    assert rep.non_css_defects[0]["fix_type"] == "asset_or_markup"
+    assert "missing-hero-404.png" in rep.non_css_defects[0]["src"]
+
+
+def test_audit_target_vlm_grounding_rejects_fabricated_selectors_and_404_css(
+    browser_pool: BrowserPool,
+    tmp_path: Path,
+) -> None:
+    """VLM runtime output must drop zero-match/h1:0 hallucinations and 404 object-fit patches before verify."""
+    from pixelcritic.runtime.loop import audit_target
+
+    html = """<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>
+  body { margin: 0; font-family: system-ui, sans-serif; background: #fff; color: #111827; padding: 20px; }
+  .hero-shot { width: 320px; height: 180px; display: block; }
+  .faint-note { color: #e5e7eb; }
+</style></head>
+<body>
+  <main>
+    <p class="faint-note">Readable status text</p>
+    <img class="hero-shot" src="does-not-exist-404.jpg" alt="Missing shot">
+  </main>
+</body></html>"""
+    page_path = tmp_path / "hn_and_404.html"
+    page_path.write_text(html, encoding="utf-8")
+
+    hallucinated_payload = json.dumps(
+        {
+            "verdict": "broken",
+            "scores": {"visual_craft": 4.0, "usability_a11y": 4.0, "anti_slop": 8.0},
+            "defects": [
+                {
+                    "id": "d1",
+                    "category": "z_index_occlusion",
+                    "severity": "critical",
+                    "viewport": "desktop",
+                    "bbox_1000": [0, 0, 1000, 120],
+                    "selector": "header.pc-header",
+                    "explanation": "Sticky header occludes h1 by 92% on initial load.",
+                    "css_patch": {
+                        "selector": "header.pc-header",
+                        "declarations": {"position": "static"},
+                    },
+                },
+                {
+                    "id": "d2",
+                    "category": "broken_or_unmatted_image",
+                    "severity": "critical",
+                    "viewport": "desktop",
+                    "bbox_1000": [10, 140, 340, 320],
+                    "selector": "img.hero-shot",
+                    "explanation": "Hero image shows 139% aspect distortion.",
+                    "css_patch": {
+                        "selector": "img.hero-shot",
+                        "declarations": {"object-fit": "cover"},
+                    },
+                },
+                {
+                    "id": "d3",
+                    "category": "wcag_contrast_fail",
+                    "severity": "major",
+                    "viewport": "desktop",
+                    "bbox_1000": [10, 20, 300, 50],
+                    "selector": "p.faint-note",
+                    "explanation": "Low contrast note text against white background.",
+                    "css_patch": {
+                        "selector": "p.faint-note",
+                        "declarations": {"color": "#111827"},
+                    },
+                },
+            ],
+        }
+    )
+    backend = CallableBackend(
+        fn=lambda _req: (hallucinated_payload, 0.0),
+        model_id="mock-hallucinating-vlm",
+        runtime_label="unit-mock",
+    )
+
+    result = audit_target(
+        page_path,
+        viewports=("desktop",),
+        mode="FAST",
+        backend=backend,
+        verify_fix=True,
+        pool=browser_pool,
+    )
+    rep = result.reports[0]
+    assert len(rep.rejected_hallucinations) >= 2
+    assert "header.pc-header" not in rep.css_diff
+    assert "object-fit" not in rep.css_diff
+    assert "p.faint-note" in rep.css_diff
+    assert any(d.get("selector") == "img.hero-shot" for d in rep.non_css_defects)
+    assert rep.verification is not None
+    assert rep.verification["passed"] is True
+
+
+def test_cli_audit_baseline_pr_diff_and_repo_source_mapping(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """CLI --save-baseline, --baseline, and --repo must pass unchanged legacy pages and fail only on new regressions."""
+    from pixelcritic.cli import main
+
+    repo_dir = tmp_path / "demo_repo"
+    repo_dir.mkdir()
+    (repo_dir / "styles.css").write_text(
+        ".size-chip {\n  width: 24px;\n  height: 24px;\n}\n.pr-note {\n  color: #e5e7eb;\n}\n",
+        encoding="utf-8",
+    )
+
+    legacy_html = """<!DOCTYPE html>
+<html><head><style>
+  body { margin: 0; background: #fff; color: #111827; padding: 16px; }
+  .size-chip { width: 24px; height: 24px; }
+</style></head><body><main>
+  <h1>Legacy App</h1>
+  <button class="size-chip">S</button>
+  <button class="size-chip">M</button>
+</main></body></html>"""
+    pr_html = legacy_html.replace(
+        "</main>",
+        '<p class="pr-note" style="color: #e5e7eb;">New PR regression text</p></main>',
+    )
+
+    legacy_path = repo_dir / "index.html"
+    pr_path = repo_dir / "pr_index.html"
+    legacy_path.write_text(legacy_html, encoding="utf-8")
+    pr_path.write_text(pr_html, encoding="utf-8")
+    baseline_file = tmp_path / "baseline.json"
+
+    # 1. Save baseline + resolve source locations
+    rc_save = main(
+        [
+            "audit",
+            str(legacy_path),
+            "--viewport",
+            "mobile",
+            "--backend",
+            "deterministic",
+            "--repo",
+            str(repo_dir),
+            "--save-baseline",
+            str(baseline_file),
+            "--json",
+        ]
+    )
+    out_save = json.loads(capsys.readouterr().out)
+    assert rc_save == 0
+    assert baseline_file.is_file()
+    assert out_save["source_locations"]
+    assert any(
+        loc["file"].endswith("styles.css")
+        for locs in out_save["source_locations"].values()
+        for loc in locs
+    )
+
+    # 2. Unchanged legacy page against baseline -> exit 0 (0 new regressions)
+    rc_same = main(
+        [
+            "audit",
+            str(legacy_path),
+            "--viewport",
+            "mobile",
+            "--backend",
+            "deterministic",
+            "--baseline",
+            str(baseline_file),
+            "--json",
+        ]
+    )
+    out_same = json.loads(capsys.readouterr().out)
+    assert rc_same == 0
+    assert out_same["baseline_diff"]["new_count"] == 0
+    assert out_same["baseline_diff"]["existing_count"] >= 1
+
+    # 3. PR page introducing 1 new contrast bug -> exit 2 (1 new regression)
+    rc_reg = main(
+        [
+            "audit",
+            str(pr_path),
+            "--viewport",
+            "mobile",
+            "--backend",
+            "deterministic",
+            "--baseline",
+            str(baseline_file),
+            "--repo",
+            str(repo_dir),
+            "--json",
+        ]
+    )
+    out_reg = json.loads(capsys.readouterr().out)
+    assert rc_reg == 2
+    assert out_reg["baseline_diff"]["new_count"] >= 1
+    assert any(d["category"] == "wcag_contrast_fail" for d in out_reg["baseline_diff"]["new_defects"])
+
+
+def test_mcp_diff_baseline_tool_registered_and_functional(
+    tmp_path: Path,
+) -> None:
+    """MCP server must expose pixelcritic_diff_baseline with source-mapped PR regression reporting."""
+    from pixelcritic.mcp_server import create_mcp_server, pixelcritic_diff_baseline
+
+    server = create_mcp_server()
+    if hasattr(server, "list_tools"):
+        tools = server.list_tools()
+        if isinstance(tools, list):
+            assert "pixelcritic_diff_baseline" in tools
+
+    repo_dir = tmp_path / "mcp_repo"
+    repo_dir.mkdir()
+    (repo_dir / "app.css").write_text(".tiny-btn { width: 22px; height: 22px; }\n", encoding="utf-8")
+    html_file = repo_dir / "page.html"
+    html_file.write_text(
+        '<!DOCTYPE html><html><body style="background:#fff;color:#111">'
+        '<button class="tiny-btn" style="width:22px;height:22px">Go</button></body></html>',
+        encoding="utf-8",
+    )
+    base_path = tmp_path / "mcp_base.json"
+
+    res_init = pixelcritic_diff_baseline(
+        target=str(html_file),
+        baseline_path=str(base_path),
+        viewports=["mobile"],
+        save_baseline=True,
+        repo_root=str(repo_dir),
+    )
+    assert base_path.is_file()
+    assert res_init["source_locations"]
+
+    res_diff = pixelcritic_diff_baseline(
+        target=str(html_file),
+        baseline_path=str(base_path),
+        viewports=["mobile"],
+        repo_root=str(repo_dir),
+    )
+    assert res_diff["baseline_diff"]["new_count"] == 0
+    assert res_diff["baseline_diff"]["exit_code"] == 0
+
